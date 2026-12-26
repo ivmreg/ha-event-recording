@@ -81,7 +81,12 @@ class EventRecordingStorageSensor(SensorEntity):
         committed_bytes = int(getattr(ledger, "committed_bytes", 0) or 0)
         committed_count = int(getattr(ledger, "committed_count", 0) or 0)
         in_flight_bytes = int(ledger.total_in_flight_charge()) if hasattr(ledger, "total_in_flight_charge") else 0
-        budget_mb = int(getattr(self._coordinator, "retention_size_mb", 0) or 0)
+        policy = getattr(self._store, "storage_policy", None)
+        budget_mb = int(
+            getattr(policy, "retention_size_mb", 0)
+            or getattr(self._coordinator, "retention_size_mb", 0)
+            or 0
+        )
         used_mb = round(committed_bytes / (1024 * 1024), 2)
         util_pct = round((used_mb / budget_mb) * 100.0, 1) if budget_mb > 0 else 0.0
         try:
@@ -129,9 +134,8 @@ class EventRecordingActiveCapturesSensor(SensorEntity):
         waiting = int(getattr(slot_mgr, "waiting_tasks", 0) or 0)
         capacity = int(getattr(slot_mgr, "capacity", 0) or 0)
         effective = int(getattr(slot_mgr, "effective_capacity", capacity) or 0)
-        quarantined = (
-            int(registry.quarantined_count()) if registry and hasattr(registry, "quarantined_count") else 0
-        )
+        raw_quarantined = getattr(registry, "quarantined_count", 0) if registry else 0
+        quarantined = int(raw_quarantined() if callable(raw_quarantined) else (raw_quarantined or 0))
         self._attr_native_value = active
         self._attr_extra_state_attributes = {
             "effective_capacity": effective,
@@ -167,7 +171,9 @@ class EventRecordingCaptureIssuesSensor(SensorEntity):
         expired = int(getattr(self._coordinator, "expired_captures_count", 0) or 0)
         timeouts = int(getattr(self._coordinator, "queue_timeouts_count", 0) or 0)
         overflows = int(getattr(self._coordinator, "queue_overflows_count", 0) or 0)
-        buffer_mgr = getattr(self._coordinator, "buffer_manager", None)
+        buffer_mgr = getattr(self._coordinator, "go2rtc_buffers", None) or getattr(
+            self._coordinator, "buffer_manager", None
+        )
         buf_count = 0
         if buffer_mgr is not None:
             bufs = getattr(buffer_mgr, "_buffers", None)
