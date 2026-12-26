@@ -117,12 +117,18 @@ CLOCK_SOURCE_GO2RTC = "go2rtc"
 CLOCK_SOURCE_CAMERA = "camera"
 CLOCK_SOURCE_UNKNOWN = "unknown"
 
+# Home Assistant bus events
+EVENT_RECORDING_FINALIZED = "event_recording_event_finalized"
+
 # Services
 SERVICE_LOG_EVENT = "log_event"
 SERVICE_RECORD = "record"
 SERVICE_RECORD_EVENTS = "record_events"
 SERVICE_ATTACH_MEDIA = "attach_media"
 SERVICE_FINALIZE = "finalize"
+SERVICE_SET_BOOKMARK = "set_bookmark"
+SERVICE_DELETE_EVENT = "delete_event"
+SERVICE_GET_MEDIA_URL = "get_media_url"
 
 # WebSocket commands
 WS_TYPE_EVENTS = "event_recording/events"
@@ -130,6 +136,8 @@ WS_TYPE_EVENT = "event_recording/event"
 WS_TYPE_SUBSCRIBE = "event_recording/subscribe"
 WS_TYPE_MEDIA = "event_recording/media"
 WS_TYPE_PROCESS = "event_recording/process"
+WS_TYPE_BOOKMARK = "event_recording/bookmark"
+WS_TYPE_DELETE = "event_recording/delete"
 WS_TYPE_LIST_ACTIVITY = "event_recording/list_activity"
 WS_TYPE_INCIDENT = "event_recording/incident"
 WS_TYPE_INCIDENTS = "event_recording/incidents"

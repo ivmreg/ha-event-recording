@@ -252,3 +252,71 @@ finalize:
       required: true
       selector:
         text: {}
+
+set_bookmark:
+  name: Bookmark Event
+  description: Mark or unmark an event as bookmarked to protect its media from retention pruning.
+  fields:
+    event_id:
+      name: Event ID
+      description: Identifier of the event to bookmark or unbookmark.
+      required: true
+      selector:
+        text: {}
+    bookmarked:
+      name: Bookmarked
+      description: True to protect this event from retention pruning, false to allow normal retention.
+      required: true
+      selector:
+        boolean: {}
+
+delete_event:
+  name: Delete Event
+  description: Atomically delete a recorded event and unlink its owned media files (admin/automation only; fails if actively pinned).
+  fields:
+    event_id:
+      name: Event ID
+      description: Identifier of the event to delete.
+      required: true
+      selector:
+        text: {}
+
+get_media_url:
+  name: Get Signed Media URL
+  description: Generate a short-lived authenticated URL for an event thumbnail or media clip, suitable for mobile notification attachments.
+  fields:
+    event_id:
+      name: Event ID
+      description: Identifier of the recorded event.
+      required: true
+      selector:
+        text: {}
+    media_id:
+      name: Media ID
+      description: Specific media item identifier. Omit to resolve the event thumbnail (or first clip when thumbnail is false).
+      required: false
+      selector:
+        text: {}
+    thumbnail:
+      name: Thumbnail
+      description: Return the thumbnail image URL when media_id is omitted.
+      required: false
+      default: true
+      selector:
+        boolean: {}
+    download:
+      name: Force Download
+      description: Include Content-Disposition attachment header on the signed media URL.
+      required: false
+      default: false
+      selector:
+        boolean: {}
+    ttl_seconds:
+      name: Expiry Seconds
+      description: Signature validity duration in seconds (30 to 3600).
+      required: false
+      default: 300
+      selector:
+        number:
+          min: 30
+          max: 3600

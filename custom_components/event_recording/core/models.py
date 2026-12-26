@@ -189,6 +189,7 @@ class RecordedEvent:
     access_entities: tuple[str, ...] = ()  # Entity IDs controlling access
     owner_user_id: str | None = None  # Fallback admin/owner check if access_entities empty
     correlation_id: str | None = None
+    bookmarked: bool = False
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
 
@@ -377,6 +378,7 @@ def to_public_dto(event: RecordedEvent, *, omit_correlation: bool = False) -> di
         "media": media_dto,
         "coverage": event.coverage,
         "annotations": public_annotations,
+        "bookmarked": event.bookmarked,
     }
     if not omit_correlation and event.correlation_id is not None:
         res["correlation_id"] = event.correlation_id

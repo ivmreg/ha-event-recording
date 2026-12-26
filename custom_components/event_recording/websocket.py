@@ -17,6 +17,8 @@ from .api import get_api
 from .const import (
     DATA_STORE,
     DOMAIN,
+    WS_TYPE_BOOKMARK,
+    WS_TYPE_DELETE,
     WS_TYPE_EVENT,
     WS_TYPE_EVENTS,
     WS_TYPE_INCIDENT,
@@ -98,6 +100,8 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_handle_subscribe)
     websocket_api.async_register_command(hass, ws_handle_media)
     websocket_api.async_register_command(hass, ws_handle_process)
+    websocket_api.async_register_command(hass, ws_handle_bookmark)
+    websocket_api.async_register_command(hass, ws_handle_delete)
     websocket_api.async_register_command(hass, ws_handle_incident)
     websocket_api.async_register_command(hass, ws_handle_list_activity)
 
@@ -110,6 +114,13 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
         vol.Required("type"): WS_TYPE_EVENTS,
         vol.Optional("source_id"): str,
         vol.Optional("kind"): str,
+        vol.Optional("start_after"): str,
+        vol.Optional("start_before"): str,
+        vol.Optional("bookmarked_only"): bool,
+        vol.Optional("activity_type"): vol.In(
+            ["delivery", "person", "car", "animal", "child", "other", "unknown"]
+        ),
+        vol.Optional("query"): str,
         vol.Optional("exclude_current_complete_annotation"): _validate_annotation_exclusion,
         vol.Optional("exclude_journal_only"): bool,
         vol.Optional("limit", default=50): vol.All(vol.Coerce(int), vol.Range(min=1, max=100)),
@@ -157,6 +168,16 @@ async def ws_handle_events(
         filters["source_id"] = msg["source_id"]
     if "kind" in msg:
         filters["kind"] = msg["kind"]
+    if msg.get("start_after"):
+        filters["start_after"] = msg["start_after"]
+    if msg.get("start_before"):
+        filters["start_before"] = msg["start_before"]
+    if msg.get("bookmarked_only") is True:
+        filters["bookmarked_only"] = True
+    if msg.get("activity_type"):
+        filters["activity_type"] = msg["activity_type"]
+    if msg.get("query") and str(msg["query"]).strip():
+        filters["query"] = str(msg["query"]).strip()[:120]
     if "exclude_current_complete_annotation" in msg:
         filters["exclude_current_complete_annotation"] = msg["exclude_current_complete_annotation"]
     if msg.get("exclude_journal_only") is True:
@@ -353,6 +374,7 @@ async def ws_handle_subscribe(
         vol.Required("event_id"): str,
         vol.Optional("media_id"): str,
         vol.Optional("thumbnail_id"): str,
+        vol.Optional("download", default=False): cv.boolean,
         vol.Optional("expires_in", default=300): vol.All(
             vol.Coerce(int), vol.Range(min=30, max=300)
         ),
@@ -472,6 +494,8 @@ async def ws_handle_media(
         return
 
     base_path = f"/api/event_recording/media/{event_id}/{subpath}"
+    if msg.get("download"):
+        base_path = f"{base_path}?download=1"
     signed_path = async_sign_path(
         hass,
         base_path,
@@ -527,6 +551,92 @@ async def ws_handle_process(
 
     accepted = await api.trigger_consumer_retry(consumer_id, event_id)
     connection.send_result(msg["id"], {"accepted": bool(accepted)})
+
+
+# -----------------------------------------------------------------------------
+# 5b. event_recording/bookmark & event_recording/delete
+# -----------------------------------------------------------------------------
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): WS_TYPE_BOOKMARK,
+        vol.Required("event_id"): str,
+        vol.Required("bookmarked"): cv.boolean,
+    }
+)
+@websocket_api.async_response
+async def ws_handle_bookmark(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Toggle durable bookmark status on an event. Admin ONLY."""
+    if not connection.user or not connection.user.is_admin:
+        connection.send_error(msg["id"], "unauthorized", "Admin privileges required")
+        return
+
+    domain_data = hass.data.get(DOMAIN, {})
+    store: JournalStore | None = domain_data.get(DATA_STORE)
+    if not store:
+        connection.send_error(msg["id"], "not_found", "Event Recording is not initialized")
+        return
+
+    event_id = msg["event_id"]
+    event = await store.get_event(event_id)
+    if not event:
+        connection.send_error(msg["id"], "not_found", f"Event '{event_id}' not found")
+        return
+    if not is_user_authorized_for_event(connection.user, event):
+        connection.send_error(msg["id"], "unauthorized", "Access denied")
+        return
+
+    updated = await store.set_event_bookmarked(event_id, bool(msg["bookmarked"]))
+    if not updated:
+        connection.send_error(msg["id"], "not_found", f"Event '{event_id}' not found")
+        return
+    connection.send_result(msg["id"], {"event": to_public_dto(updated)})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): WS_TYPE_DELETE,
+        vol.Required("event_id"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_handle_delete(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Atomically delete an event and unlink its owned media. Admin ONLY."""
+    if not connection.user or not connection.user.is_admin:
+        connection.send_error(msg["id"], "unauthorized", "Admin privileges required")
+        return
+
+    domain_data = hass.data.get(DOMAIN, {})
+    store: JournalStore | None = domain_data.get(DATA_STORE)
+    if not store:
+        connection.send_error(msg["id"], "not_found", "Event Recording is not initialized")
+        return
+
+    event_id = msg["event_id"]
+    event = await store.get_event(event_id)
+    if not event:
+        connection.send_error(msg["id"], "not_found", f"Event '{event_id}' not found")
+        return
+    if not is_user_authorized_for_event(connection.user, event):
+        connection.send_error(msg["id"], "unauthorized", "Access denied")
+        return
+
+    deleted = await store.delete_event(event_id)
+    if not deleted:
+        connection.send_error(
+            msg["id"],
+            "delete_blocked",
+            "Event cannot be deleted while actively pinned for processing",
+        )
+        return
+    connection.send_result(msg["id"], {"event_id": event_id, "deleted": True})
 
 
 # -----------------------------------------------------------------------------
@@ -630,6 +740,13 @@ def _matches_activity_exclusion(
         vol.Required("type"): WS_TYPE_LIST_ACTIVITY,
         vol.Optional("source_id"): str,
         vol.Optional("kind"): str,
+        vol.Optional("start_after"): str,
+        vol.Optional("start_before"): str,
+        vol.Optional("bookmarked_only"): bool,
+        vol.Optional("activity_type"): vol.In(
+            ["delivery", "person", "car", "animal", "child", "other", "unknown"]
+        ),
+        vol.Optional("query"): str,
         vol.Optional("exclude_current_complete_annotation"): _validate_annotation_exclusion,
         vol.Optional("exclude_journal_only"): bool,
         vol.Optional("group_by_incident", default=False): bool,
@@ -666,6 +783,11 @@ async def ws_handle_list_activity(
 
     source_id_filter = msg.get("source_id")
     kind_filter = msg.get("kind")
+    start_after_filter = msg.get("start_after")
+    start_before_filter = msg.get("start_before")
+    bookmarked_only = msg.get("bookmarked_only") is True
+    activity_type_filter = msg.get("activity_type")
+    query_filter = str(msg.get("query") or "").strip().lower()[:120]
     exclude_journal_only = msg.get("exclude_journal_only") is True
     annotation_exclusion = msg.get("exclude_current_complete_annotation")
 
@@ -674,10 +796,52 @@ async def ws_handle_list_activity(
         # useful warnings, rather than successful journal-only captures.
         return not ev.media and not ev.capture_error and ev.capture_state in ("ready", "expired")
 
+    def _event_matches_query(ev: RecordedEvent) -> bool:
+        if not query_filter:
+            return True
+        haystack_parts = [ev.source_id or "", ev.kind or "", ev.label or ""]
+        ann = ev.annotations.get("event_vision")
+        if (
+            isinstance(ann, dict)
+            and ann.get("status") == "complete"
+            and ann.get("media_revision") == ev.media_revision
+        ):
+            haystack_parts.append(str(ann.get("summary") or ""))
+            details = ann.get("activity_details")
+            if isinstance(details, dict):
+                haystack_parts.append(str(details.get("title") or ""))
+            objs = ann.get("objects")
+            if isinstance(objs, list):
+                haystack_parts.extend(str(o) for o in objs)
+        return query_filter in " ".join(haystack_parts).lower()
+
+    def _event_matches_activity_type(ev: RecordedEvent) -> bool:
+        if not activity_type_filter:
+            return True
+        ann = ev.annotations.get("event_vision")
+        if (
+            not isinstance(ann, dict)
+            or ann.get("status") != "complete"
+            or ann.get("media_revision") != ev.media_revision
+        ):
+            return False
+        details = ann.get("activity_details")
+        return isinstance(details, dict) and details.get("type") == activity_type_filter
+
     def _event_passes_filters(ev: RecordedEvent) -> bool:
         if source_id_filter and ev.source_id != source_id_filter:
             return False
         if kind_filter and ev.kind != kind_filter:
+            return False
+        if start_after_filter and (format_iso(ev.start_at) or "") < start_after_filter:
+            return False
+        if start_before_filter and (format_iso(ev.start_at) or "") > start_before_filter:
+            return False
+        if bookmarked_only and not ev.bookmarked:
+            return False
+        if not _event_matches_activity_type(ev):
+            return False
+        if not _event_matches_query(ev):
             return False
         if exclude_journal_only and _is_journal_only(ev):
             return False
@@ -691,6 +855,20 @@ async def ws_handle_list_activity(
         if source_id_filter and not any(m.source_id == source_id_filter for m in members):
             return False
         if kind_filter and not any(m.kind == kind_filter for m in members):
+            return False
+        if start_after_filter and not any(
+            (format_iso(m.start_at) or "") >= start_after_filter for m in members
+        ):
+            return False
+        if start_before_filter and not any(
+            (format_iso(m.start_at) or "") <= start_before_filter for m in members
+        ):
+            return False
+        if bookmarked_only and not any(m.bookmarked for m in members):
+            return False
+        if activity_type_filter and not any(_event_matches_activity_type(m) for m in members):
+            return False
+        if query_filter and not any(_event_matches_query(m) for m in members):
             return False
         if exclude_journal_only and members and all(_is_journal_only(m) for m in members):
             return False

@@ -29,6 +29,7 @@ from .const import (
     ERROR_QUEUE_TIMEOUT,
     ERROR_RESOURCE_QUARANTINED,
     ERROR_STORAGE_CAPACITY_EXCEEDED,
+    EVENT_RECORDING_FINALIZED,
     MODE_EXTEND,
     MODE_NATIVE_FIXED,
     MODE_NATIVE_SNAPSHOT,
@@ -188,6 +189,29 @@ class CaptureExecutor:
     def slot_manager(self) -> Any:
         return self.coordinator.slot_manager
 
+    def _fire_finalized_event(self, event: Any) -> None:
+        bus = getattr(self.hass, "bus", None)
+        if bus is None or not hasattr(bus, "async_fire") or event is None:
+            return
+        try:
+            from .core.models import format_iso
+
+            bus.async_fire(
+                EVENT_RECORDING_FINALIZED,
+                {
+                    "event_id": event.event_id,
+                    "source_id": event.source_id,
+                    "kind": event.kind,
+                    "capture_state": event.capture_state,
+                    "capture_error": event.capture_error,
+                    "media_count": sum(1 for m in event.media if m.available),
+                    "media_revision": event.media_revision,
+                    "start_at": format_iso(event.start_at),
+                },
+            )
+        except Exception as err:
+            _LOGGER.debug("Failed to fire %s bus event: %s", EVENT_RECORDING_FINALIZED, err)
+
     async def finish_capture(
         self,
         event_id: str,
@@ -229,15 +253,23 @@ class CaptureExecutor:
             _LOGGER.debug(
                 "Conditional finish for event %s: status=%s", event_id, result.status
             )
+            if result.status == "finished" and result.event is not None:
+                self._fire_finalized_event(result.event)
             return result
 
         if valid_clips_count == 0:
             terminal_error = error or "ZERO_CLIPS_RECORDED"
-            await self.store.update_capture_state(event_id, "failed", error_code=terminal_error)
+            updated = await self.store.update_capture_state(
+                event_id, "failed", error_code=terminal_error
+            )
         elif error:
-            await self.store.update_capture_state(event_id, "partial", error_code=error)
+            updated = await self.store.update_capture_state(
+                event_id, "partial", error_code=error
+            )
         else:
-            await self.store.finalize_event(event_id)
+            updated = await self.store.finalize_event(event_id)
+        if updated is not None:
+            self._fire_finalized_event(updated)
         return None
 
     async def _finish_before_capture(

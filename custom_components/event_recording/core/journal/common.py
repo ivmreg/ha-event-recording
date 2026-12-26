@@ -30,7 +30,7 @@ def chunked[T](items: Sequence[T], size: int = SQLITE_IN_CHUNK_SIZE) -> Iterator
     for idx in range(0, len(items), size):
         yield items[idx : idx + size]
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 MAX_PIN_LEASE_SECONDS = 900.0
 DEFAULT_PIN_LEASE_SECONDS = 300.0
 

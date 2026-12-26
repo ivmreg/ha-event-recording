@@ -177,6 +177,7 @@ class EventsMixin(JournalStoreBase):
             access_entities=access_entities,
             owner_user_id=event_row["owner_user_id"],
             correlation_id=event_row.get("correlation_id"),
+            bookmarked=bool(event_row.get("bookmarked", 0)),
             created_at=ensure_utc(event_row["created_at"]),
             updated_at=ensure_utc(event_row["updated_at"]),
         )
@@ -256,6 +257,51 @@ class EventsMixin(JournalStoreBase):
             if "start_before" in filters:
                 clauses.append("start_at <= ?")
                 params.append(format_iso(ensure_utc(filters["start_before"])))
+            if filters.get("bookmarked_only") is True:
+                clauses.append("COALESCE(bookmarked, 0) = 1")
+            if filters.get("activity_type"):
+                clauses.append(
+                    """
+                    EXISTS (
+                        SELECT 1
+                        FROM annotations AS a
+                        WHERE a.event_id = events.event_id
+                          AND a.namespace = 'event_vision'
+                          AND a.status = 'complete'
+                          AND a.expected_media_revision = events.media_revision
+                          AND json_extract(a.payload_json, '$.activity_details.type') = ?
+                    )
+                    """
+                )
+                params.append(str(filters["activity_type"]))
+            if filters.get("query"):
+                raw_q = str(filters["query"]).strip()[:120]
+                if raw_q:
+                    escaped = raw_q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                    pattern = f"%{escaped}%"
+                    clauses.append(
+                        """
+                        (
+                            COALESCE(label, '') LIKE ? ESCAPE '\\'
+                            OR source_id LIKE ? ESCAPE '\\'
+                            OR kind LIKE ? ESCAPE '\\'
+                            OR EXISTS (
+                                SELECT 1
+                                FROM annotations AS a
+                                WHERE a.event_id = events.event_id
+                                  AND a.namespace = 'event_vision'
+                                  AND a.status = 'complete'
+                                  AND a.expected_media_revision = events.media_revision
+                                  AND (
+                                      COALESCE(json_extract(a.payload_json, '$.summary'), '') LIKE ? ESCAPE '\\'
+                                      OR COALESCE(json_extract(a.payload_json, '$.activity_details.title'), '') LIKE ? ESCAPE '\\'
+                                      OR COALESCE(json_extract(a.payload_json, '$.objects'), '') LIKE ? ESCAPE '\\'
+                                  )
+                            )
+                        )
+                        """
+                    )
+                    params.extend([pattern, pattern, pattern, pattern, pattern, pattern])
 
             annotation_exclusion = filters.get("exclude_current_complete_annotation")
             if annotation_exclusion is not None:
@@ -561,6 +607,63 @@ class EventsMixin(JournalStoreBase):
                 next_cur = f"{last_r['sort_time']}|{last_r['item_type']}|{last_r['item_id']}"
 
             return items, next_cur
+
+    async def set_event_bookmarked(
+        self, event_id: str, bookmarked: bool
+    ) -> RecordedEvent | None:
+        """Toggle durable bookmark flag protecting an event from retention pruning."""
+        validate_safe_id(event_id, "event_id")
+        ev, notify_tuple = await asyncio.to_thread(
+            self._sync_set_event_bookmarked, event_id, bool(bookmarked)
+        )
+        if notify_tuple:
+            self._notify_subscribers(*notify_tuple)
+        return ev
+
+    def _sync_set_event_bookmarked(
+        self, event_id: str, bookmarked: bool
+    ) -> tuple[RecordedEvent | None, tuple[str, int] | None]:
+        with self._lock:
+            assert self._conn is not None
+            cur = self._conn.cursor()
+            cur.execute("SELECT revision, bookmarked FROM events WHERE event_id = ?;", (event_id,))
+            row = cur.fetchone()
+            if not row:
+                return None, None
+
+            target_int = 1 if bookmarked else 0
+            if int(row.get("bookmarked") or 0) == target_int:
+                cur.execute("SELECT * FROM events WHERE event_id = ?;", (event_id,))
+                return self._sync_hydrate_event(cur, cur.fetchone()), None
+
+            now_str = format_iso(utc_now()) or ""
+            new_rev = int(row["revision"]) + 1
+            cur.execute("BEGIN IMMEDIATE;")
+            try:
+                cur.execute(
+                    "UPDATE events SET bookmarked = ?, revision = ?, updated_at = ? WHERE event_id = ?;",
+                    (target_int, new_rev, now_str, event_id),
+                )
+                cur.execute("COMMIT;")
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+            cur.execute("SELECT * FROM events WHERE event_id = ?;", (event_id,))
+            ev = self._sync_hydrate_event(cur, cur.fetchone())
+            return ev, (event_id, new_rev)
+
+    async def count_bookmarked_events(self) -> int:
+        """Return count of currently bookmarked events."""
+        return await asyncio.to_thread(self._sync_count_bookmarked_events)
+
+    def _sync_count_bookmarked_events(self) -> int:
+        with self._lock:
+            assert self._conn is not None
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM events WHERE COALESCE(bookmarked, 0) = 1;"
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
 
     async def delete_event(self, event_id: str) -> bool:
         """Explicitly delete an event, unlinking media and cascading to incident memberships."""

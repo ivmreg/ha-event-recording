@@ -93,7 +93,16 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
         _LOGGER.error("Failed to initialize Event Recording integration: %s", err)
         # Rollback partial setup
         if "services" in registered_items:
-            for s_name in ("log_event", "record", "record_events", "attach_media", "finalize"):
+            for s_name in (
+                "log_event",
+                "record",
+                "record_events",
+                "attach_media",
+                "finalize",
+                "set_bookmark",
+                "delete_event",
+                "get_media_url",
+            ):
                 hass.services.async_remove(DOMAIN, s_name)
         return False
 
@@ -178,6 +187,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[DOMAIN][DATA_COORDINATOR] = coordinator
     hass.data[DOMAIN][DATA_API] = api
 
+    from homeassistant.const import Platform
+
+    await hass.config_entries.async_forward_entry_setups(entry, [Platform.SENSOR])
+
     # Graceful stop on HA shutdown
     async def _async_on_ha_stop(event: Event) -> None:
         await coordinator.stop()
@@ -190,8 +203,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload an Event Recording config entry."""
+    from homeassistant.const import Platform
+
     from .coordinator import RecordingCoordinator
     from .core.store import JournalStore
+
+    await hass.config_entries.async_unload_platforms(entry, [Platform.SENSOR])
 
     domain_data = hass.data.get(DOMAIN, {})
 

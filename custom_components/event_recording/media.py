@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 
 from aiohttp import web
@@ -97,12 +98,20 @@ class EventRecordingMediaView(HomeAssistantView):
         if status_code == 404 or target_path is None or content_type is None:
             return web.Response(status=404, text="Media asset not found or unavailable")
 
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "private, no-store",
+            "Content-Type": content_type,
+        }
+        query = getattr(request, "query", None)
+        if query and query.get("download") in ("1", "true", "yes"):
+            safe_source = re.sub(r"[^A-Za-z0-9_-]+", "_", event.source_id or "event").strip("_")[:40] or "event"
+            ext = target_path.suffix or (".jpg" if "jpeg" in content_type else ".mp4")
+            filename = f"{safe_source}_{event_id[:8]}_{media_id[:8]}{ext}"
+            headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+
         # Return FileResponse with private, no-store for clean revocation support
         return web.FileResponse(
             path=target_path,
-            headers={
-                "Accept-Ranges": "bytes",
-                "Cache-Control": "private, no-store",
-                "Content-Type": content_type,
-            },
+            headers=headers,
         )

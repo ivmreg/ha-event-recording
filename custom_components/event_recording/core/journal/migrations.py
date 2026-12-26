@@ -512,3 +512,24 @@ class MigrationsMixin(JournalStoreBase):
             except Exception:
                 cur.execute("ROLLBACK;")
                 raise
+
+        if current_version < 6:
+            cur.execute("BEGIN IMMEDIATE;")
+            try:
+                cur.execute("PRAGMA table_info(events);")
+                event_cols = {col["name"] for col in cur.fetchall()}
+                if "bookmarked" not in event_cols:
+                    cur.execute(
+                        "ALTER TABLE events ADD COLUMN bookmarked INTEGER NOT NULL DEFAULT 0;"
+                    )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_events_bookmarked ON events(bookmarked, start_at DESC);"
+                )
+                cur.execute(
+                    "INSERT INTO schema_info(version, applied_at) VALUES (6, ?);",
+                    (format_iso(self.now()),),
+                )
+                cur.execute("COMMIT;")
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise

@@ -269,6 +269,7 @@ class PinsRetentionMixin(JournalStoreBase):
                         """
                         SELECT m.* FROM media m JOIN events e ON e.event_id = m.event_id
                         WHERE m.available = 1 AND e.capture_state NOT IN ('requested', 'recording')
+                          AND COALESCE(e.bookmarked, 0) = 0
                           AND NOT EXISTS (SELECT 1 FROM media_pins p
                               WHERE p.event_id = m.event_id AND p.expires_at > ?)
                           AND (? IS NULL OR m.created_at < ? OR (? IS NOT NULL AND ? > ?))

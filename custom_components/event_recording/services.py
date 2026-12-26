@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import logging
 import uuid
+from datetime import timedelta
 from typing import Any
 
+from homeassistant.components.http.auth import async_sign_path
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse, callback
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import config_validation as cv
@@ -31,18 +33,22 @@ from .const import (
     DEFAULT_ENABLE_AUTO_ASSOCIATION,
     DEFAULT_MAX_INCIDENT_SPAN_SECONDS,
     DOMAIN,
+    EVENT_RECORDING_FINALIZED,
     MODE_EXTEND,
     MODE_NATIVE_FIXED,
     MODE_NATIVE_SNAPSHOT,
     PROVIDER_GO2RTC,
     PROVIDER_HOME_ASSISTANT,
     SERVICE_ATTACH_MEDIA,
+    SERVICE_DELETE_EVENT,
     SERVICE_FINALIZE,
+    SERVICE_GET_MEDIA_URL,
     SERVICE_LOG_EVENT,
     SERVICE_RECORD,
     SERVICE_RECORD_EVENTS,
+    SERVICE_SET_BOOKMARK,
 )
-from .core.models import utc_now, validate_correlation_id
+from .core.models import format_iso, utc_now, validate_correlation_id
 from .core.store import JournalStore
 from .vol_compat import vol
 
@@ -188,6 +194,31 @@ SCHEMA_ATTACH_MEDIA = vol.Schema(
 SCHEMA_FINALIZE = vol.Schema(
     {
         vol.Required("event_id"): cv.string,
+    }
+)
+
+SCHEMA_SET_BOOKMARK = vol.Schema(
+    {
+        vol.Required("event_id"): cv.string,
+        vol.Required("bookmarked"): cv.boolean,
+    }
+)
+
+SCHEMA_DELETE_EVENT = vol.Schema(
+    {
+        vol.Required("event_id"): cv.string,
+    }
+)
+
+SCHEMA_GET_MEDIA_URL = vol.Schema(
+    {
+        vol.Required("event_id"): cv.string,
+        vol.Optional("media_id"): cv.string,
+        vol.Optional("thumbnail", default=True): cv.boolean,
+        vol.Optional("download", default=False): cv.boolean,
+        vol.Optional("ttl_seconds", default=300): vol.All(
+            vol.Coerce(int), vol.Range(min=30, max=3600)
+        ),
     }
 )
 
@@ -638,7 +669,172 @@ def async_register_services(hass: HomeAssistant) -> None:
                     raise Unauthorized(context=call.context)
 
         event = await store.finalize_event(event_id)
+        if hasattr(hass, "bus") and hasattr(hass.bus, "async_fire"):
+            hass.bus.async_fire(
+                EVENT_RECORDING_FINALIZED,
+                {
+                    "event_id": event.event_id,
+                    "source_id": event.source_id,
+                    "kind": event.kind,
+                    "capture_state": event.capture_state,
+                    "capture_error": event.capture_error,
+                    "media_count": sum(1 for m in event.media if m.available),
+                    "media_revision": event.media_revision,
+                    "start_at": format_iso(event.start_at),
+                },
+            )
         return {"event_id": event.event_id, "capture_state": event.capture_state}
+
+    async def handle_set_bookmark(call: ServiceCall) -> dict[str, Any]:
+        domain_data = hass.data.get(DOMAIN, {})
+        store: JournalStore | None = domain_data.get(DATA_STORE)
+        if not store:
+            raise HomeAssistantError("Event Recording integration is not initialized")
+
+        event_id = call.data["event_id"]
+        bookmarked = bool(call.data["bookmarked"])
+        event = await store.get_event(event_id)
+        if not event:
+            raise HomeAssistantError(f"Event '{event_id}' not found")
+
+        if call.context.user_id is not None:
+            user = await hass.auth.async_get_user(call.context.user_id)
+            if not user or not getattr(user, "is_active", True):
+                raise Unauthorized(context=call.context)
+            if not user.is_admin:
+                if event.owner_user_id and event.owner_user_id == user.id:
+                    pass
+                elif event.access_entities:
+                    await _check_human_permission(hass, call, event.access_entities, "control")
+                else:
+                    raise Unauthorized(context=call.context)
+
+        updated = await store.set_event_bookmarked(event_id, bookmarked)
+        if not updated:
+            raise HomeAssistantError(f"Event '{event_id}' not found")
+        return {"event_id": updated.event_id, "bookmarked": updated.bookmarked}
+
+    async def handle_delete_event(call: ServiceCall) -> dict[str, Any]:
+        domain_data = hass.data.get(DOMAIN, {})
+        store: JournalStore | None = domain_data.get(DATA_STORE)
+        if not store:
+            raise HomeAssistantError("Event Recording integration is not initialized")
+
+        if call.context.user_id is not None:
+            user = await hass.auth.async_get_user(call.context.user_id)
+            if not user or not getattr(user, "is_active", True) or not user.is_admin:
+                raise Unauthorized(context=call.context)
+
+        event_id = call.data["event_id"]
+        deleted = await store.delete_event(event_id)
+        if not deleted:
+            raise HomeAssistantError(
+                f"Event '{event_id}' could not be deleted (not found or actively pinned)"
+            )
+        return {"event_id": event_id, "deleted": True}
+
+    async def handle_get_media_url(call: ServiceCall) -> dict[str, Any]:
+        domain_data = hass.data.get(DOMAIN, {})
+        store: JournalStore | None = domain_data.get(DATA_STORE)
+        if not store:
+            raise HomeAssistantError("Event Recording integration is not initialized")
+
+        event_id = call.data["event_id"]
+        event = await store.get_event(event_id)
+        if not event:
+            raise HomeAssistantError(f"Event '{event_id}' not found")
+
+        signing_user: Any = None
+        if call.context.user_id is not None:
+            from .websocket import is_user_authorized_for_event
+
+            signing_user = await hass.auth.async_get_user(call.context.user_id)
+            if not is_user_authorized_for_event(signing_user, event):
+                raise Unauthorized(context=call.context)
+        else:
+            auth = getattr(hass, "auth", None)
+            if auth and hasattr(auth, "async_get_owner"):
+                try:
+                    signing_user = await auth.async_get_owner()
+                except Exception:
+                    signing_user = None
+
+        media_id = call.data.get("media_id")
+        want_thumbnail = bool(call.data.get("thumbnail", True)) and not media_id
+        download = bool(call.data.get("download", False))
+        ttl_seconds = max(30, min(int(call.data.get("ttl_seconds", 300)), 3600))
+
+        if want_thumbnail:
+            from .thumbnails import async_ensure_thumbnail
+
+            await async_ensure_thumbnail(hass, store, event)
+
+        media_root = store.media_root
+
+        def _resolve_subpath() -> tuple[str | None, str | None]:
+            resolved_root = media_root.resolve()
+            if want_thumbnail:
+                from .thumbnails import thumbnail_path
+
+                thumb_file = thumbnail_path(resolved_root, event).resolve()
+                if (
+                    thumb_file.is_relative_to(resolved_root)
+                    and thumb_file.is_file()
+                    and any(m.available for m in event.media)
+                ):
+                    return "thumbnail", "image/jpeg"
+                img_item = next(
+                    (m for m in event.media if m.kind == "image" and m.available), None
+                )
+                if img_item:
+                    target = (resolved_root / img_item.file_name).resolve()
+                    if target.is_relative_to(resolved_root) and target.is_file():
+                        return img_item.id, img_item.mime_type
+                return None, None
+
+            target_item = (
+                next((m for m in event.media if m.id == media_id and m.available), None)
+                if media_id
+                else next((m for m in event.media if m.available), None)
+            )
+            if not target_item:
+                return None, None
+            target = (resolved_root / target_item.file_name).resolve()
+            if not target.is_relative_to(resolved_root) or not target.is_file():
+                return None, None
+            return target_item.id, target_item.mime_type
+
+        subpath, mime_type = await hass.async_add_executor_job(_resolve_subpath)
+        if not subpath or not mime_type:
+            raise HomeAssistantError(f"Requested media for event '{event_id}' is not available")
+
+        base_path = f"/api/event_recording/media/{event_id}/{subpath}"
+        if download:
+            base_path = f"{base_path}?download=1"
+
+        refresh_token_id: str | None = None
+        if signing_user is not None:
+            tokens = getattr(signing_user, "refresh_tokens", None)
+            if tokens:
+                first_token = next(iter(tokens.values()), None)
+                refresh_token_id = getattr(first_token, "id", None)
+
+        if refresh_token_id:
+            signed_path = async_sign_path(
+                hass,
+                base_path,
+                timedelta(seconds=ttl_seconds),
+                refresh_token_id=refresh_token_id,
+            )
+        else:
+            signed_path = async_sign_path(hass, base_path, timedelta(seconds=ttl_seconds))
+
+        expiry_dt = utc_now() + timedelta(seconds=ttl_seconds)
+        return {
+            "url": signed_path,
+            "expires_at": format_iso(expiry_dt),
+            "mime_type": mime_type,
+        }
 
     hass.services.async_register(
         DOMAIN,
@@ -674,4 +870,25 @@ def async_register_services(hass: HomeAssistant) -> None:
         handle_finalize,
         schema=SCHEMA_FINALIZE,
         supports_response=SupportsResponse.OPTIONAL,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_SET_BOOKMARK,
+        handle_set_bookmark,
+        schema=SCHEMA_SET_BOOKMARK,
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_DELETE_EVENT,
+        handle_delete_event,
+        schema=SCHEMA_DELETE_EVENT,
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_GET_MEDIA_URL,
+        handle_get_media_url,
+        schema=SCHEMA_GET_MEDIA_URL,
+        supports_response=SupportsResponse.ONLY,
     )
