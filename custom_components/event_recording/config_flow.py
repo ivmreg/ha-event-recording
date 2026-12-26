@@ -7,11 +7,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-try:
-    import probatio as vol
-except ImportError:
-    import voluptuous as vol
-
 from homeassistant import config_entries, data_entry_flow
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
@@ -28,10 +23,6 @@ from .const import (
     CONF_CHUNK_SECONDS,
     CONF_ENABLE_AUTO_ASSOCIATION,
     CONF_ENABLE_DEBUG_LOGGING,
-    CONF_EXPORT_DELAY_SECONDS,
-    CONF_FRIGATE_AUTH_TOKEN,
-    CONF_FRIGATE_BASE_URL,
-    CONF_FRIGATE_CAMERA_NAME,
     CONF_GO2RTC_BASE_URL,
     CONF_GO2RTC_PASSWORD,
     CONF_GO2RTC_STREAM,
@@ -50,7 +41,6 @@ from .const import (
     DEFAULT_CHUNK_SECONDS,
     DEFAULT_ENABLE_AUTO_ASSOCIATION,
     DEFAULT_ENABLE_DEBUG_LOGGING,
-    DEFAULT_EXPORT_DELAY_SECONDS,
     DEFAULT_MAX_INCIDENT_SPAN_SECONDS,
     DEFAULT_MAX_PARALLEL_RESOURCES,
     DEFAULT_MAX_QUEUE_DEPTH,
@@ -61,7 +51,6 @@ from .const import (
     DEFAULT_RETENTION_DAYS,
     DEFAULT_RETENTION_SIZE_MB,
     DOMAIN,
-    MODE_BUFFERED,
     MODE_EXTEND,
     MODE_NATIVE_FIXED,
     MODE_NATIVE_SNAPSHOT,
@@ -71,7 +60,6 @@ from .const import (
 from .core.validation import (
     SPEC_AUTO_ASSOCIATION_TOLERANCE_SECONDS,
     SPEC_CHUNK_SECONDS,
-    SPEC_EXPORT_DELAY_SECONDS,
     SPEC_LOOKBACK_SECONDS,
     SPEC_MAX_INCIDENT_SPAN_SECONDS,
     SPEC_MAX_PARALLEL_RESOURCES,
@@ -87,6 +75,7 @@ from .core.validation import (
     ValidationError,
 )
 from .validation import number_spec_selector
+from .vol_compat import vol
 
 # Native Home Assistant form section ids. Sections are presentation only: all
 # values are stored as flat option keys, never nested under these ids.
@@ -127,11 +116,6 @@ _CAMERA_ROW_FIELDS: tuple[str, ...] = (
     "lookback_seconds",
     "chunk_seconds",
     CONF_GO2RTC_STREAM,
-    CONF_FRIGATE_BASE_URL,
-    CONF_FRIGATE_CAMERA_NAME,
-    CONF_FRIGATE_AUTH_TOKEN,
-    "clear_frigate_auth_token",
-    CONF_EXPORT_DELAY_SECONDS,
     "ownership_group",
     "correlation_group",
     "zone",
@@ -156,11 +140,6 @@ _CAMERA_ROW_LABELS = {
     "lookback_seconds": "Lookback",
     "chunk_seconds": "Chunk duration",
     CONF_GO2RTC_STREAM: "go2rtc stream alias",
-    CONF_FRIGATE_BASE_URL: "Frigate base URL",
-    CONF_FRIGATE_CAMERA_NAME: "Frigate camera name",
-    CONF_FRIGATE_AUTH_TOKEN: "Frigate API token",
-    "clear_frigate_auth_token": "Clear saved Frigate token",
-    CONF_EXPORT_DELAY_SECONDS: "Export delay",
     "ownership_group": "Ownership group",
     "correlation_group": "Correlation group",
     "zone": "Zone",
@@ -197,11 +176,6 @@ _CAMERA_ERROR_HINTS = {
         "source time uncertainty must be between 0 and 300 seconds"
     ),
     "invalid_hold": "the stored hold setting is invalid",
-    "invalid_frigate_base_url": "Frigate base URL must start with http:// or https://",
-    "invalid_frigate_camera_name": (
-        "Frigate camera name may only use letters, numbers, underscores, and hyphens"
-    ),
-    "invalid_export_delay_seconds": "export delay must be a whole number from 0 to 60 seconds",
 }
 
 _MISSING = object()
@@ -662,7 +636,6 @@ class EventRecordingOptionsFlow(config_entries.OptionsFlow):
             {"value": MODE_EXTEND, "label": "Extend (continuous chunked)"},
             {"value": MODE_NATIVE_FIXED, "label": "Native Fixed Clip"},
             {"value": MODE_NATIVE_SNAPSHOT, "label": "Native Snapshot"},
-            {"value": MODE_BUFFERED, "label": "Buffered Provider Export (Frigate NVR)"},
         ]
         provider_choices = [
             {"value": PROVIDER_HOME_ASSISTANT, "label": "Home Assistant camera stream"},
@@ -715,25 +688,6 @@ class EventRecordingOptionsFlow(config_entries.OptionsFlow):
                 default=self._global_chunk_seconds(),
             ),
             CONF_GO2RTC_STREAM: _object_field(selector.TextSelector(), "go2rtc stream alias"),
-            CONF_FRIGATE_BASE_URL: _object_field(selector.TextSelector(), "Frigate base URL"),
-            CONF_FRIGATE_CAMERA_NAME: _object_field(
-                selector.TextSelector(), "Frigate camera name"
-            ),
-            CONF_FRIGATE_AUTH_TOKEN: _object_field(
-                selector.TextSelector(
-                    selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
-                ),
-                "Frigate API token (blank keeps the saved token)",
-                default="",
-            ),
-            "clear_frigate_auth_token": _object_field(
-                selector.BooleanSelector(), "Clear saved Frigate token", default=False
-            ),
-            CONF_EXPORT_DELAY_SECONDS: _object_field(
-                number_spec_selector(SPEC_EXPORT_DELAY_SECONDS, unit_of_measurement="s"),
-                "Export delay",
-                default=DEFAULT_EXPORT_DELAY_SECONDS,
-            ),
             "ownership_group": _object_field(selector.TextSelector(), "Ownership group"),
             "correlation_group": _object_field(selector.TextSelector(), "Correlation group"),
             "zone": _object_field(selector.TextSelector(), "Zone"),
@@ -788,14 +742,6 @@ class EventRecordingOptionsFlow(config_entries.OptionsFlow):
                 base.get("chunk_seconds"), self._global_chunk_seconds()
             ),
             CONF_GO2RTC_STREAM: str(base.get(CONF_GO2RTC_STREAM) or ""),
-            CONF_FRIGATE_BASE_URL: str(base.get(CONF_FRIGATE_BASE_URL) or ""),
-            CONF_FRIGATE_CAMERA_NAME: str(base.get(CONF_FRIGATE_CAMERA_NAME) or ""),
-            # Saved and attempted secrets are never part of a form default.
-            CONF_FRIGATE_AUTH_TOKEN: "",
-            "clear_frigate_auth_token": False,
-            CONF_EXPORT_DELAY_SECONDS: _form_number(
-                base.get(CONF_EXPORT_DELAY_SECONDS), DEFAULT_EXPORT_DELAY_SECONDS
-            ),
             "ownership_group": str(base.get("ownership_group") or ""),
             "correlation_group": str(base.get("correlation_group") or ""),
             "zone": str(base.get("zone") or ""),
@@ -871,11 +817,9 @@ class EventRecordingOptionsFlow(config_entries.OptionsFlow):
 
             # Identity is the camera entity: an unchanged row keeps its stored
             # profile byte-for-byte, including unknown keys and saved secrets.
-            # A token attempt or a clear request always takes the merge path.
             stored_profile = stored.get(entity_id)
             if (
                 stored_profile is not None
-                and not self._row_touches_token(row)
                 and display_rows[-1] == seed_rows.get(entity_id)
             ):
                 profiles[entity_id] = dict(stored_profile)
@@ -913,10 +857,8 @@ class EventRecordingOptionsFlow(config_entries.OptionsFlow):
                     max_window_seconds=self._global_max_window_seconds(),
                 )
             )
-            is_new = True
         else:
             profile = dict(stored_profile)
-            is_new = False
 
         for field in ("source_id", "label"):
             if field not in row:
@@ -934,7 +876,6 @@ class EventRecordingOptionsFlow(config_entries.OptionsFlow):
             ("lookback_seconds", SPEC_LOOKBACK_SECONDS),
             ("chunk_seconds", SPEC_CHUNK_SECONDS),
             ("max_window_seconds", SPEC_MAX_WINDOW_SECONDS),
-            (CONF_EXPORT_DELAY_SECONDS, SPEC_EXPORT_DELAY_SECONDS),
         ):
             if field not in row:
                 continue
@@ -963,7 +904,7 @@ class EventRecordingOptionsFlow(config_entries.OptionsFlow):
             else:
                 errors[field] = f"invalid_{field}"
 
-        for field in (CONF_GO2RTC_STREAM, CONF_FRIGATE_BASE_URL, CONF_FRIGATE_CAMERA_NAME):
+        for field in (CONF_GO2RTC_STREAM,):
             if field not in row:
                 continue
             value = row[field]
@@ -1000,17 +941,6 @@ class EventRecordingOptionsFlow(config_entries.OptionsFlow):
             else:
                 errors["adjacent_zones"] = "invalid_adjacent_zones"
 
-        # Credentials only ever move within one camera entity: blank keeps the
-        # stored token, the clear flag removes it, a typed token replaces it.
-        clear_token = bool(row.get("clear_frigate_auth_token", False))
-        typed_token = row.get(CONF_FRIGATE_AUTH_TOKEN)
-        if clear_token:
-            profile[CONF_FRIGATE_AUTH_TOKEN] = None
-        elif isinstance(typed_token, str) and typed_token.strip():
-            profile[CONF_FRIGATE_AUTH_TOKEN] = typed_token.strip()
-        elif is_new:
-            profile[CONF_FRIGATE_AUTH_TOKEN] = None
-
         profile.setdefault("hard_cap_behavior", "stop")
 
         for field, error_key in validate_camera_profile(entity_id, profile).items():
@@ -1022,18 +952,9 @@ class EventRecordingOptionsFlow(config_entries.OptionsFlow):
         display = {
             key: value
             for key, value in row.items()
-            if key in _CAMERA_ROW_FIELD_SET and key != CONF_FRIGATE_AUTH_TOKEN
+            if key in _CAMERA_ROW_FIELD_SET
         }
-        display[CONF_FRIGATE_AUTH_TOKEN] = ""
         return display
-
-    @staticmethod
-    def _row_touches_token(row: Mapping[str, Any]) -> bool:
-        """Return True when the raw row replaces or clears the Frigate token."""
-        if bool(row.get("clear_frigate_auth_token", False)):
-            return True
-        typed_token = row.get(CONF_FRIGATE_AUTH_TOKEN)
-        return isinstance(typed_token, str) and bool(typed_token.strip())
 
     def _row_reference(self, entity_id: str, index: int) -> str:
         """Return a concise, secret-free row reference for error details."""

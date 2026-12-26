@@ -6,11 +6,6 @@ import logging
 import uuid
 from typing import Any
 
-try:
-    import probatio as vol
-except ImportError:
-    import voluptuous as vol
-
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse, callback
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import config_validation as cv
@@ -36,7 +31,6 @@ from .const import (
     DEFAULT_ENABLE_AUTO_ASSOCIATION,
     DEFAULT_MAX_INCIDENT_SPAN_SECONDS,
     DOMAIN,
-    MODE_BUFFERED,
     MODE_EXTEND,
     MODE_NATIVE_FIXED,
     MODE_NATIVE_SNAPSHOT,
@@ -50,6 +44,7 @@ from .const import (
 )
 from .core.models import utc_now, validate_correlation_id
 from .core.store import JournalStore
+from .vol_compat import vol
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -464,7 +459,6 @@ def async_register_services(hass: HomeAssistant) -> None:
                 MODE_EXTEND,
                 MODE_NATIVE_FIXED,
                 MODE_NATIVE_SNAPSHOT,
-                MODE_BUFFERED,
             ):
                 raise HomeAssistantError("Unsupported camera recording mode")
 

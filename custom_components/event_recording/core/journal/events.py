@@ -22,7 +22,7 @@ from ..models import (
     utc_now,
     validate_safe_id,
 )
-from .common import CommitEffects, JournalStoreBase
+from .common import CommitEffects, JournalStoreBase, chunked
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -40,25 +40,35 @@ class EventsMixin(JournalStoreBase):
         if not rows:
             return []
         ids = [row["event_id"] for row in rows]
-        placeholders = ",".join("?" for _ in ids)
-        children: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        unique_ids = list(dict.fromkeys(ids))
+        children: dict[str, dict[str, list[dict[str, Any]]]] = {
+            "source_journal": {},
+            "media": {},
+            "annotations": {},
+        }
         for table, order in (
             ("source_journal", "id"),
             ("media", "created_at"),
             ("annotations", "namespace"),
         ):
+            grouped = children[table]
+            for id_chunk in chunked(unique_ids):
+                placeholders = ",".join("?" for _ in id_chunk)
+                cur.execute(
+                    f"SELECT * FROM {table} WHERE event_id IN ({placeholders}) ORDER BY {order};",
+                    list(id_chunk),
+                )
+                for child in cur.fetchall():
+                    grouped.setdefault(child["event_id"], []).append(child)
+        pinned: set[str] = set()
+        now_iso = format_iso(utc_now())
+        for id_chunk in chunked(unique_ids):
+            placeholders = ",".join("?" for _ in id_chunk)
             cur.execute(
-                f"SELECT * FROM {table} WHERE event_id IN ({placeholders}) ORDER BY {order};", ids
+                f"SELECT DISTINCT event_id FROM media_pins WHERE event_id IN ({placeholders}) AND expires_at > ?;",
+                [*id_chunk, now_iso],
             )
-            grouped: dict[str, list[dict[str, Any]]] = {}
-            for child in cur.fetchall():
-                grouped.setdefault(child["event_id"], []).append(child)
-            children[table] = grouped
-        cur.execute(
-            f"SELECT DISTINCT event_id FROM media_pins WHERE event_id IN ({placeholders}) AND expires_at > ?;",
-            [*ids, format_iso(utc_now())],
-        )
-        pinned = {row["event_id"] for row in cur.fetchall()}
+            pinned.update(row["event_id"] for row in cur.fetchall())
         return [
             self._event_from_rows(
                 row,
@@ -377,8 +387,7 @@ class EventsMixin(JournalStoreBase):
             cur = self._conn.cursor()
 
             if not group_by_incident:
-                # Direct events timeline
-                query = "SELECT 'event' AS item_type, event_id AS item_id, start_at AS sort_time FROM events"
+                query = "SELECT * FROM events"
                 params: list[Any] = []
                 if cursor and "|" in cursor:
                     parts = cursor.split("|")
@@ -393,27 +402,25 @@ class EventsMixin(JournalStoreBase):
 
                 has_more = len(rows) > limit
                 page_rows = rows[:limit]
-                items: list[dict[str, Any]] = []
-                for r in page_rows:
-                    cur.execute("SELECT * FROM events WHERE event_id = ?;", (r["item_id"],))
-                    ev_row = cur.fetchone()
-                    if ev_row:
-                        ev = self._sync_hydrate_event(cur, ev_row)
-                        items.append(
-                            {
-                                "type": "event",
-                                "event": ev,
-                                "sort_time": r["sort_time"],
-                                "item_id": r["item_id"],
-                            }
-                        )
+                if not page_rows:
+                    return [], None
+
+                hydrated = self._sync_hydrate_events(cur, page_rows)
+                items: list[dict[str, Any]] = [
+                    {
+                        "type": "event",
+                        "event": ev,
+                        "sort_time": r["start_at"],
+                        "item_id": ev.event_id,
+                    }
+                    for r, ev in zip(page_rows, hydrated, strict=True)
+                ]
                 next_cur = None
                 if has_more and page_rows:
                     last_r = page_rows[-1]
-                    next_cur = f"{last_r['sort_time']}|event|{last_r['item_id']}"
+                    next_cur = f"{last_r['start_at']}|event|{last_r['event_id']}"
                 return items, next_cur
 
-            # group_by_incident = True: Unified union of incidents and events
             base_sql = """
                 SELECT 'incident' AS item_type, incident_id AS item_id, anchor_at AS sort_time
                 FROM incidents
@@ -421,7 +428,7 @@ class EventsMixin(JournalStoreBase):
                 SELECT 'event' AS item_type, event_id AS item_id, start_at AS sort_time
                 FROM events e
             """
-            params = []
+            params: list[Any] = []
             where_clause = ""
             if cursor and "|" in cursor:
                 parts = cursor.split("|")
@@ -445,51 +452,104 @@ class EventsMixin(JournalStoreBase):
 
             has_more = len(rows) > limit
             page_rows = rows[:limit]
+            if not page_rows:
+                return [], None
 
-            items = []
+            page_incident_ids = [r["item_id"] for r in page_rows if r["item_type"] == "incident"]
+            page_event_ids = [r["item_id"] for r in page_rows if r["item_type"] == "event"]
+
+            incidents_by_id: dict[str, Any] = {}
+            if page_incident_ids:
+                incidents_by_id = self._sync_hydrate_incidents_batch(cur, page_incident_ids)
+
+            members_by_incident: dict[str, list[Any]] = {}
+            if page_incident_ids:
+                member_ids_by_incident: dict[str, list[str]] = {}
+                unique_member_rows: dict[str, dict[str, Any]] = {}
+                for inc_chunk in chunked(page_incident_ids):
+                    inc_placeholders = ",".join("?" for _ in inc_chunk)
+                    cur.execute(
+                        f"""
+                        SELECT im.incident_id, e.* FROM incident_memberships im
+                        JOIN events e ON e.event_id = im.event_id
+                        WHERE im.incident_id IN ({inc_placeholders})
+                        ORDER BY im.incident_id, e.start_at ASC, e.event_id ASC;
+                        """,
+                        list(inc_chunk),
+                    )
+                    for r in cur.fetchall():
+                        eid = r["event_id"]
+                        member_ids_by_incident.setdefault(r["incident_id"], []).append(eid)
+                        if eid not in unique_member_rows:
+                            unique_member_rows[eid] = r
+
+                if unique_member_rows:
+                    hydrated_members = self._sync_hydrate_events(
+                        cur, list(unique_member_rows.values())
+                    )
+                    member_events_by_id = {ev.event_id: ev for ev in hydrated_members}
+                    for iid in page_incident_ids:
+                        members_by_incident[iid] = [
+                            member_events_by_id[eid]
+                            for eid in member_ids_by_incident.get(iid, [])
+                            if eid in member_events_by_id
+                        ]
+
+            events_by_id: dict[str, Any] = {}
+            event_incident_ids: dict[str, list[str]] = {}
+            if page_event_ids:
+                event_rows: dict[str, dict[str, Any]] = {}
+                for ev_chunk in chunked(page_event_ids):
+                    ev_placeholders = ",".join("?" for _ in ev_chunk)
+                    cur.execute(
+                        f"SELECT * FROM events WHERE event_id IN ({ev_placeholders});",
+                        list(ev_chunk),
+                    )
+                    for r in cur.fetchall():
+                        event_rows[r["event_id"]] = r
+
+                    cur.execute(
+                        f"""
+                        SELECT event_id, incident_id FROM incident_memberships
+                        WHERE event_id IN ({ev_placeholders});
+                        """,
+                        list(ev_chunk),
+                    )
+                    for r in cur.fetchall():
+                        event_incident_ids.setdefault(r["event_id"], []).append(r["incident_id"])
+
+                hydrated_events = self._sync_hydrate_events(
+                    cur, [event_rows[eid] for eid in page_event_ids if eid in event_rows]
+                )
+                events_by_id = {ev.event_id: ev for ev in hydrated_events}
+
+            items: list[dict[str, Any]] = []
             for r in page_rows:
                 itype = r["item_type"]
                 iid = r["item_id"]
                 stime = r["sort_time"]
 
                 if itype == "incident":
-                    inc = getattr(self, "_sync_hydrate_incident")(cur, iid)
+                    inc = incidents_by_id.get(iid)
                     if not inc:
                         continue
-                    cur.execute(
-                        """
-                        SELECT e.* FROM events e
-                        JOIN incident_memberships im ON im.event_id = e.event_id
-                        WHERE im.incident_id = ?
-                        ORDER BY e.start_at ASC, e.event_id ASC;
-                        """,
-                        (iid,),
-                    )
-                    members = [self._sync_hydrate_event(cur, m_row) for m_row in cur.fetchall()]
                     items.append(
                         {
                             "type": "incident",
                             "incident": inc,
-                            "members": members,
+                            "members": members_by_incident.get(iid, []),
                             "sort_time": stime,
                             "item_id": iid,
                         }
                     )
                 else:
-                    cur.execute("SELECT * FROM events WHERE event_id = ?;", (iid,))
-                    ev_row = cur.fetchone()
-                    if ev_row:
-                        ev = self._sync_hydrate_event(cur, ev_row)
-                        cur.execute(
-                            "SELECT incident_id FROM incident_memberships WHERE event_id = ?;",
-                            (iid,),
-                        )
-                        inc_ids = [r["incident_id"] for r in cur.fetchall()]
+                    ev = events_by_id.get(iid)
+                    if ev:
                         items.append(
                             {
                                 "type": "event",
                                 "event": ev,
-                                "incident_ids": inc_ids,
+                                "incident_ids": event_incident_ids.get(iid, []),
                                 "sort_time": stime,
                                 "item_id": iid,
                             }
@@ -549,7 +609,7 @@ class EventsMixin(JournalStoreBase):
                         "UPDATE incidents SET membership_revision = membership_revision + 1, updated_at = ? WHERE incident_id = ?;",
                         (now_str, inc_id),
                     )
-                    getattr(self, "_sync_recompute_incident_span")(cur, inc_id)
+                    self._sync_recompute_incident_span(cur, inc_id)
                 cur.execute("COMMIT;")
             except Exception:
                 cur.execute("ROLLBACK;")
@@ -562,8 +622,11 @@ class EventsMixin(JournalStoreBase):
                     if unlink_promoted_media(self._media_root, fn):
                         freed_bytes += sz
                         unlinked_count += 1
-                except Exception:
-                    pass
+                except Exception as err:
+                    _LOGGER.warning(
+                        "Failed to unlink media file %s during event %s deletion: %s",
+                        fn, event_id, err,
+                    )
 
             if unlinked_count > 0:
                 self.ledger.record_unlinked(freed_bytes, count=unlinked_count)

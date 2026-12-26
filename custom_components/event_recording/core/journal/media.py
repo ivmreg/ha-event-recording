@@ -395,7 +395,7 @@ class MediaMixin(JournalStoreBase):
                 raise
 
             cur.execute("SELECT * FROM events WHERE event_id = ?;", (event_id,))
-            ev = getattr(self, "_sync_hydrate_event")(cur, cur.fetchone())
+            ev = self._sync_hydrate_event(cur, cur.fetchone())
 
             media_item = MediaItem(
                 id=media_id,
@@ -761,7 +761,7 @@ class MediaMixin(JournalStoreBase):
                 incident_ids = [r["incident_id"] for r in cur.fetchall()]
                 incident_notifications: list[tuple[str, int]] = []
                 for inc_id in incident_ids:
-                    getattr(self, "_sync_recompute_incident_span")(cur, inc_id)
+                    self._sync_recompute_incident_span(cur, inc_id)
                     cur.execute(
                         "SELECT membership_revision FROM incidents WHERE incident_id = ?;",
                         (inc_id,),
@@ -777,7 +777,7 @@ class MediaMixin(JournalStoreBase):
                 raise
 
             cur.execute("SELECT * FROM events WHERE event_id = ?;", (event_id,))
-            ev = getattr(self, "_sync_hydrate_event")(cur, cur.fetchone())
+            ev = self._sync_hydrate_event(cur, cur.fetchone())
 
             media_item = MediaItem(
                 id=media_id,

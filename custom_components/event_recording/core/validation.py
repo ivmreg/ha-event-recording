@@ -319,9 +319,6 @@ SPEC_LOOKBACK_SECONDS = NumberSpec(
 SPEC_MAX_WINDOW_SECONDS = NumberSpec(
     name="max_window_seconds", min_val=1, max_val=300, is_integer=True, default=300
 )
-SPEC_EXPORT_DELAY_SECONDS = NumberSpec(
-    name="export_delay_seconds", min_val=0, max_val=60, is_integer=True, default=5
-)
 SPEC_TAIL_WINDOW_SECONDS = NumberSpec(
     name="tail_window_seconds", min_val=0.0, max_val=300.0, is_integer=False, default=0.0
 )
@@ -344,5 +341,4 @@ SPEC_LABEL = StringSpec(name="label", min_len=1, max_len=256)
 SPEC_GROUP_OR_ZONE = StringSpec(
     name="group_or_zone", min_len=1, max_len=64, disallow_control_chars=True, strip=False
 )
-SPEC_FRIGATE_CAMERA_NAME = IdSpec(name="frigate_camera_name", max_len=128)
 

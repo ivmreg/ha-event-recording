@@ -30,7 +30,7 @@ from ..models import (
     validate_payload_json,
     validate_safe_id,
 )
-from .common import JournalStoreBase
+from .common import JournalStoreBase, chunked
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -425,6 +425,38 @@ class IncidentsMixin(JournalStoreBase):
     # Incident Token & Span Computation
     # -------------------------------------------------------------------------
 
+    @staticmethod
+    def _annotation_input_repr(ann_row: dict[str, Any] | None) -> str:
+        """Build canonical token fragment for one member event annotation row."""
+        if not ann_row:
+            return "none"
+        gen = ann_row["generation"]
+        st = ann_row["status"]
+        p_raw = ann_row["payload_json"]
+        try:
+            p_obj = json.loads(p_raw) if p_raw else {}
+        except Exception:
+            p_obj = {}
+        p_dict = canonical_annotation_payload(p_obj) if isinstance(p_obj, dict) else {}
+        p_str = canonical_json_dumps(p_dict)
+        p_hash = hashlib.sha256(p_str.encode("utf-8")).hexdigest()[:16]
+        return f"g={gen}:s={st}:p={p_hash}"
+
+    @classmethod
+    def _format_input_token(
+        cls,
+        membership_rev: int,
+        input_namespace: str,
+        members: list[dict[str, Any]],
+        annotations_by_event_ns: dict[tuple[str, str], dict[str, Any]],
+    ) -> str:
+        parts: list[str] = [f"mrev:{membership_rev}", f"ns:{input_namespace}"]
+        for m in members:
+            eid = m["event_id"]
+            ann_row = annotations_by_event_ns.get((eid, input_namespace))
+            parts.append(f"{eid}:{m['media_revision']}:{cls._annotation_input_repr(ann_row)}")
+        return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+
     def _sync_compute_incident_input_token(
         self, cur: sqlite3.Cursor, incident_id: str, input_namespace: str
     ) -> str:
@@ -432,53 +464,9 @@ class IncidentsMixin(JournalStoreBase):
 
         Unrelated annotations do NOT invalidate this token.
         """
-        cur.execute(
-            "SELECT membership_revision FROM incidents WHERE incident_id = ?;", (incident_id,)
-        )
-        inc_row = cur.fetchone()
-        membership_rev = inc_row["membership_revision"] if inc_row else 1
-
-        cur.execute(
-            """
-            SELECT e.event_id, e.media_revision
-            FROM incident_memberships m
-            JOIN events e ON m.event_id = e.event_id
-            WHERE m.incident_id = ?
-            ORDER BY e.event_id ASC;
-            """,
-            (incident_id,),
-        )
-        member_rows = cur.fetchall()
-
-        parts: list[str] = [f"mrev:{membership_rev}", f"ns:{input_namespace}"]
-        for m in member_rows:
-            eid = m["event_id"]
-            m_rev = m["media_revision"]
-            cur.execute(
-                """
-                SELECT generation, status, payload_json
-                FROM annotations
-                WHERE event_id = ? AND namespace = ?;
-                """,
-                (eid, input_namespace),
-            )
-            ann_row = cur.fetchone()
-            if ann_row:
-                gen = ann_row["generation"]
-                st = ann_row["status"]
-                p_raw = ann_row["payload_json"]
-                try:
-                    p_obj = json.loads(p_raw) if p_raw else {}
-                except Exception:
-                    p_obj = {}
-                p_dict = canonical_annotation_payload(p_obj) if isinstance(p_obj, dict) else {}
-                p_str = canonical_json_dumps(p_dict)
-                p_hash = hashlib.sha256(p_str.encode("utf-8")).hexdigest()[:16]
-                ann_repr = f"g={gen}:s={st}:p={p_hash}"
-            else:
-                ann_repr = "none"
-            parts.append(f"{eid}:{m_rev}:{ann_repr}")
-        return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+        return self._sync_compute_incident_input_tokens_batch(
+            cur, [incident_id], [input_namespace]
+        )[(incident_id, input_namespace)]
 
     def _sync_recompute_incident_span(self, cur: sqlite3.Cursor, incident_id: str) -> None:
         """Recompute dynamic span_start and span_end without changing immutable anchor_at."""
@@ -555,6 +543,191 @@ class IncidentsMixin(JournalStoreBase):
             created_at=ensure_utc(inc_row["created_at"]),
             updated_at=ensure_utc(inc_row["updated_at"]),
         )
+
+    def _sync_hydrate_incidents_batch(
+        self, cur: sqlite3.Cursor, incident_ids: list[str]
+    ) -> dict[str, Incident]:
+        """Batch-hydrate multiple incidents with bounded queries.
+
+        Fetches incident rows, annotations, membership revisions, member events,
+        and member annotations in a bounded number of chunked queries regardless
+        of incident count, then assembles Incident objects in Python.
+        """
+        if not incident_ids:
+            return {}
+
+        unique_ids = list(dict.fromkeys(incident_ids))
+        inc_rows: dict[str, dict[str, Any]] = {}
+        ann_rows_by_incident: dict[str, list[dict[str, Any]]] = {}
+        for id_chunk in chunked(unique_ids):
+            placeholders = ",".join("?" for _ in id_chunk)
+            cur.execute(
+                f"SELECT * FROM incidents WHERE incident_id IN ({placeholders});",
+                list(id_chunk),
+            )
+            for r in cur.fetchall():
+                inc_rows[r["incident_id"]] = r
+
+        if not inc_rows:
+            return {}
+
+        found_ids = list(inc_rows.keys())
+        for id_chunk in chunked(found_ids):
+            placeholders = ",".join("?" for _ in id_chunk)
+            cur.execute(
+                f"""
+                SELECT incident_id, namespace, generation, input_token, input_namespace,
+                       profile_digest, payload_json, status, updated_at
+                FROM incident_annotations
+                WHERE incident_id IN ({placeholders});
+                """,
+                list(id_chunk),
+            )
+            for ann in cur.fetchall():
+                ann_rows_by_incident.setdefault(ann["incident_id"], []).append(ann)
+
+        pairs = list(
+            dict.fromkeys(
+                (iid, ann["input_namespace"])
+                for iid, anns in ann_rows_by_incident.items()
+                for ann in anns
+            )
+        )
+
+        fresh_tokens: dict[tuple[str, str], str] = {}
+        if pairs:
+            membership_revs = {
+                iid: row["membership_revision"] for iid, row in inc_rows.items()
+            }
+            fresh_tokens = self._sync_compute_incident_input_tokens_batch(
+                cur,
+                found_ids,
+                membership_revs=membership_revs,
+                pairs=pairs,
+            )
+
+        result: dict[str, Incident] = {}
+        for iid, inc_row in inc_rows.items():
+            valid_annotations: dict[str, Any] = {}
+            for ann in ann_rows_by_incident.get(iid, []):
+                input_ns = ann["input_namespace"]
+                fresh_token = fresh_tokens.get((iid, input_ns))
+                if fresh_token is None or ann["input_token"] != fresh_token:
+                    continue
+                if ann["status"] != "ready":
+                    continue
+                payload = json.loads(ann["payload_json"]) if ann["payload_json"] else {}
+                valid_annotations[ann["namespace"]] = {
+                    "generation": ann["generation"],
+                    "status": ann["status"],
+                    "input_token": ann["input_token"],
+                    "profile_digest": ann["profile_digest"],
+                    "payload": payload,
+                    "updated_at": ann["updated_at"],
+                }
+
+            result[iid] = Incident(
+                incident_id=inc_row["incident_id"],
+                anchor_at=ensure_utc(inc_row["anchor_at"]),
+                span_start=ensure_utc(inc_row["span_start"]),
+                span_end=ensure_utc(inc_row["span_end"]),
+                membership_revision=inc_row["membership_revision"],
+                reason=inc_row.get("reason"),
+                annotations=valid_annotations,
+                created_at=ensure_utc(inc_row["created_at"]),
+                updated_at=ensure_utc(inc_row["updated_at"]),
+            )
+        return result
+
+    def _sync_compute_incident_input_tokens_batch(
+        self,
+        cur: sqlite3.Cursor,
+        incident_ids: list[str],
+        input_namespaces: list[str] | None = None,
+        *,
+        membership_revs: dict[str, int] | None = None,
+        pairs: list[tuple[str, str]] | None = None,
+    ) -> dict[tuple[str, str], str]:
+        """Batch-compute input tokens for (incident, namespace) pairs."""
+        if pairs is None:
+            if not incident_ids or not input_namespaces:
+                return {}
+            target_pairs = [
+                (iid, ns)
+                for iid in dict.fromkeys(incident_ids)
+                for ns in dict.fromkeys(input_namespaces)
+            ]
+        else:
+            target_pairs = list(dict.fromkeys(pairs))
+
+        if not target_pairs:
+            return {}
+
+        target_incident_ids = list(dict.fromkeys(iid for iid, _ in target_pairs))
+        target_namespaces = sorted({ns for _, ns in target_pairs})
+
+        if membership_revs is None:
+            revs: dict[str, int] = {}
+            for inc_chunk in chunked(target_incident_ids):
+                inc_placeholders = ",".join("?" for _ in inc_chunk)
+                cur.execute(
+                    f"SELECT incident_id, membership_revision FROM incidents WHERE incident_id IN ({inc_placeholders});",
+                    list(inc_chunk),
+                )
+                for r in cur.fetchall():
+                    revs[r["incident_id"]] = r["membership_revision"]
+        else:
+            revs = membership_revs
+
+        members_by_incident: dict[str, list[dict[str, Any]]] = {}
+        all_member_event_ids: list[str] = []
+        seen_member_ids: set[str] = set()
+        for inc_chunk in chunked(target_incident_ids):
+            inc_placeholders = ",".join("?" for _ in inc_chunk)
+            cur.execute(
+                f"""
+                SELECT m.incident_id, e.event_id, e.media_revision
+                FROM incident_memberships m
+                JOIN events e ON m.event_id = e.event_id
+                WHERE m.incident_id IN ({inc_placeholders})
+                ORDER BY m.incident_id, e.event_id ASC;
+                """,
+                list(inc_chunk),
+            )
+            for r in cur.fetchall():
+                members_by_incident.setdefault(r["incident_id"], []).append(r)
+                eid = r["event_id"]
+                if eid not in seen_member_ids:
+                    seen_member_ids.add(eid)
+                    all_member_event_ids.append(eid)
+
+        annotations_by_event_ns: dict[tuple[str, str], dict[str, Any]] = {}
+        if all_member_event_ids and target_namespaces:
+            for ns_chunk in chunked(target_namespaces):
+                ns_placeholders = ",".join("?" for _ in ns_chunk)
+                ev_chunk_size = max(1, 400 - len(ns_chunk))
+                for ev_chunk in chunked(all_member_event_ids, size=ev_chunk_size):
+                    ev_placeholders = ",".join("?" for _ in ev_chunk)
+                    cur.execute(
+                        f"""
+                        SELECT event_id, namespace, generation, status, payload_json
+                        FROM annotations
+                        WHERE event_id IN ({ev_placeholders}) AND namespace IN ({ns_placeholders});
+                        """,
+                        [*ev_chunk, *ns_chunk],
+                    )
+                    for r in cur.fetchall():
+                        annotations_by_event_ns[(r["event_id"], r["namespace"])] = r
+
+        return {
+            (iid, ns): self._format_input_token(
+                revs.get(iid, 1),
+                ns,
+                members_by_incident.get(iid, []),
+                annotations_by_event_ns,
+            )
+            for iid, ns in target_pairs
+        }
 
     async def get_incident(self, incident_id: str) -> Incident | None:
         """Fetch incident by ID off event loop, omitting obsolete annotations."""

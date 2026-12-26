@@ -11,7 +11,6 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 
-from .const import MODE_BUFFERED
 from .core.models import ResourceSession, utc_now
 from .core.store import JournalStore
 
@@ -109,7 +108,7 @@ class SessionCoordinator:
         """
         now = self._clock()
         deadline_seconds = float(queue_wait_timeout_seconds)
-        if recording_mode != MODE_BUFFERED and not session.hold:
+        if not session.hold:
             remaining_scene = (session.desired_capture_end - now).total_seconds()
             if remaining_scene <= 0:
                 return True, 0.0, now

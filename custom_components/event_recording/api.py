@@ -7,6 +7,7 @@ and register consumer capabilities without coupling to concrete AI analyzers.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -18,6 +19,8 @@ from .const import DATA_API, DOMAIN
 from .core.journal.common import DEFAULT_PIN_LEASE_SECONDS
 from .core.models import Incident, IncidentInputs, MediaPinLease, RecordedEvent
 from .core.store import JournalStore
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class ConsumerRegistration:
@@ -204,7 +207,8 @@ class RecordingAPI:
             return True
         try:
             return await consumer.is_busy()
-        except Exception:
+        except Exception as err:
+            _LOGGER.debug("Consumer %s is_busy check failed (failing closed): %s", consumer_id, err)
             return True
 
     async def are_any_consumers_busy(self) -> bool:
@@ -218,7 +222,8 @@ class RecordingAPI:
             try:
                 if await consumer.is_busy():
                     return True
-            except Exception:
+            except Exception as err:
+                _LOGGER.debug("Consumer %s is_busy check failed (failing closed): %s", consumer.id, err)
                 return True
         return False
 
@@ -240,7 +245,11 @@ class RecordingAPI:
             return False
         try:
             return await consumer.retry_callback(event_id)
-        except Exception:
+        except Exception as err:
+            _LOGGER.warning(
+                "Consumer %s retry callback failed for event %s: %s",
+                consumer_id, event_id, err,
+            )
             return False
 
     # -------------------------------------------------------------------------

@@ -8,11 +8,6 @@ import re
 from datetime import timedelta
 from typing import Any
 
-try:
-    import probatio as vol
-except ImportError:
-    import voluptuous as vol
-
 from homeassistant.components import websocket_api
 from homeassistant.components.http.auth import async_sign_path
 from homeassistant.core import HomeAssistant, callback
@@ -34,6 +29,7 @@ from .core.models import RecordedEvent, format_iso, to_public_dto, to_public_inc
 from .core.notifications import RevisionDispatcher
 from .core.store import JournalStore
 from .core.visibility import can_hide_no_activity, can_hide_video_no_activity
+from .vol_compat import vol
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -169,7 +165,7 @@ async def ws_handle_events(
     authorized_events: list[RecordedEvent] = []
     current_cursor = cursor
     next_cursor: str | None = None
-    max_scan_batches = 5
+    max_scan_batches = 10
     batch_size = max(limit * 2, 20)
 
     for _ in range(max_scan_batches):
@@ -713,7 +709,7 @@ async def ws_handle_list_activity(
     output_items: list[dict[str, Any]] = []
     current_cursor = cursor
     next_cursor: str | None = None
-    max_scan_batches = 500  # Unbounded semantic progress (safety bound against infinite loop)
+    max_scan_batches = 500  # Unbounded semantic progress; batch hydration keeps each batch constant-query
     batch_size = max(limit * 2, 50)
     incident_authorized_cache: dict[str, bool] = {}
 

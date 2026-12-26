@@ -39,7 +39,7 @@
           "chunk_seconds": "Maximum length of each recording segment; longer windows use multiple segments.",
           "retention_size_mb": "Recordings are pruned when the storage budget is reached.",
           "min_disk_free_mb": "Recording admission fails when free disk space would drop below this floor.",
-          "camera_profiles": "Each row is identified by its camera entity; use Add, Edit, and Delete in the list. Source ID and display name are inferred for new cameras; leaving the Frigate token blank keeps the saved token for that same camera. Changing a row's camera entity replaces that profile: the previous camera's token and extra settings are not carried over, and its removal is confirmed on Save.",
+          "camera_profiles": "Each row is identified by its camera entity; use Add, Edit, and Delete in the list. Source ID and display name are inferred for new cameras. Changing a row's camera entity replaces that profile: the previous camera's extra settings are not carried over, and its removal is confirmed on Save.",
           "confirm_camera_removals": "Tick to confirm removing the camera profiles no longer listed above, then Save again. Recordings and journal events are never deleted."
         },
         "sections": {
@@ -98,7 +98,7 @@
       "invalid_chunk_seconds": "Chunk duration must be a whole number from 1 to 15 seconds.",
       "invalid_max_window_seconds": "Maximum window must be a whole number from 1 to 300 seconds.",
       "max_window_below_window": "Maximum recording window must be at least the default recording window.",
-      "invalid_recording_mode": "Recording mode must be extend, native_fixed, native_snapshot, or buffered.",
+      "invalid_recording_mode": "Recording mode must be extend, native_fixed, or native_snapshot.",
       "invalid_recording_provider": "Choose Home Assistant or go2rtc as the recording provider.",
       "go2rtc_unsupported_recording_mode": "go2rtc supports only extend and native_fixed recording modes.",
       "invalid_go2rtc_stream": "Enter a named go2rtc stream alias using letters, numbers, dots, underscores, or hyphens.",
@@ -117,9 +117,6 @@
       "min_disk_free_too_low": "Minimum free disk space must be at least 50 MB.",
       "retention_size_too_low": "Retention size must be at least 50 MB.",
       "retention_days_too_low": "Retention days must be at least 1 day.",
-      "invalid_frigate_base_url": "Frigate base URL must start with http:// or https://.",
-      "invalid_frigate_camera_name": "Frigate camera name must contain only alphanumeric characters, underscores, and hyphens.",
-      "invalid_export_delay_seconds": "Export delay must be a whole number from 0 to 60 seconds.",
       "invalid_go2rtc_base_url": "Enter an HTTP or HTTPS base URL without credentials, query, or fragment.",
       "go2rtc_credentials_incomplete": "Enter both a username and password, or clear the saved password."
     }

@@ -8,12 +8,8 @@ across task cancellations and integration reloads.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import math
-import re
 import time
-import urllib.parse
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -46,10 +42,6 @@ class ResourceBusyError(RecorderError):
 
 class ResourceQuarantinedError(RecorderError):
     """Raised when capture resource is quarantined awaiting an unsettled task."""
-
-
-class BufferUnavailableError(RecorderError):
-    """Raised when external buffer export endpoint is unavailable or returns 404."""
 
 
 class RecorderRegistry:
@@ -217,8 +209,11 @@ class RecorderRegistry:
                 for ledger in list(self._bound_ledgers):
                     try:
                         ledger.release_reservation(res_id, force=True)
-                    except Exception:
-                        pass
+                    except Exception as err:
+                        _LOGGER.warning(
+                            "Failed to release quarantined reservation %s on ledger: %s",
+                            res_id, err,
+                        )
                 self._notify_settled()
             else:
                 _LOGGER.warning(
@@ -809,266 +804,3 @@ class SnapshotRecorderAdapter:
                 raise RecorderError(clean_err) from err
             finally:
                 self.registry.release_active(camera_entity, op_task, ownership_group)
-
-
-class FrigateBufferedAdapter:
-    """Buffered recording provider adapter exporting clips from Frigate NVR HTTP API.
-
-    Calls GET /api/<camera_name>/start/<start_ts>/end/<end_ts>/clip.mp4.
-    Requires explicit base_url and camera_name (no implicit defaults).
-    Enforces path traversal rejection, redirect blocking, streaming size caps,
-    and safe off-loop filesystem cleanup before unlinking on Windows.
-    """
-
-    def __init__(
-        self,
-        base_url: str | None = None,
-        auth_token: str | None = None,
-        session: Any | None = None,
-        timeout_seconds: float = 30.0,
-        max_bytes: int = 100 * 1024 * 1024,
-    ) -> None:
-        if base_url and base_url.strip():
-            b_url = base_url.strip().rstrip("/")
-            parsed = urllib.parse.urlsplit(b_url)
-            if parsed.scheme not in ("http", "https"):
-                raise RecorderError("INVALID_URL_SCHEME")
-            if parsed.username or parsed.password:
-                raise RecorderError("CREDENTIALS_IN_URL_NOT_ALLOWED")
-            if parsed.query or parsed.fragment:
-                raise RecorderError("QUERY_OR_FRAGMENT_NOT_ALLOWED")
-            self.base_url = b_url
-        else:
-            self.base_url = None
-
-        self.auth_token = auth_token.strip() if auth_token and auth_token.strip() else None
-        self._session = session
-        self.timeout = timeout_seconds
-        self.max_bytes = max_bytes
-
-    async def check_recordings_coverage(
-        self,
-        camera_name: str,
-        start_ts: float,
-        end_ts: float,
-    ) -> dict[str, Any]:
-        """Check recordings endpoint to verify coverage before clip export.
-
-        Calls GET /api/<camera_name>/recordings?after=<start_ts>&before=<end_ts>
-        and parses segment objects to verify full contiguous coverage.
-        """
-        if not self.base_url:
-            return {"configured": False, "has_coverage": False, "is_complete": False}
-
-        clean_name = camera_name.strip()
-        if not re.match(r"^[a-zA-Z0-9_-]+$", clean_name):
-            raise RecorderError("INVALID_CAMERA_NAME")
-
-        import aiohttp
-
-        url = f"{self.base_url}/api/{urllib.parse.quote(clean_name)}/recordings"
-        params = {"after": str(int(start_ts)), "before": str(int(end_ts))}
-        headers: dict[str, str] = {}
-        if self.auth_token:
-            headers["Authorization"] = f"Bearer {self.auth_token}"
-
-        close_session = False
-        session = self._session
-        if session is None:
-            session = aiohttp.ClientSession()
-            close_session = True
-
-        try:
-            async with session.get(
-                url,
-                params=params,
-                headers=headers,
-                allow_redirects=False,
-                timeout=aiohttp.ClientTimeout(total=self.timeout),
-            ) as resp:
-                if resp.status == 200:
-                    max_bytes = 1024 * 1024  # 1 MiB
-                    chunks: list[bytes] = []
-                    total_bytes = 0
-                    while total_bytes <= max_bytes:
-                        chunk = await resp.content.read(min(64 * 1024, max_bytes + 1 - total_bytes))
-                        if not isinstance(chunk, bytes):
-                            raise RecorderError("INVALID_COVERAGE_RESPONSE")
-                        if not chunk:
-                            break
-                        total_bytes += len(chunk)
-                        if total_bytes > max_bytes:
-                            return {"configured": True, "has_coverage": False, "is_complete": False}
-                        chunks.append(chunk)
-                    raw_body = b"".join(chunks)
-
-                    try:
-                        data = json.loads(raw_body.decode("utf-8")) if raw_body else []
-                    except Exception:
-                        return {"configured": True, "has_coverage": False, "is_complete": False}
-
-                    if not isinstance(data, list):
-                        return {"configured": True, "has_coverage": False, "is_complete": False}
-
-                    segments = data[:500]  # Bounded item processing
-                    intervals: list[tuple[float, float]] = []
-                    for seg in segments:
-                        if isinstance(seg, dict):
-                            try:
-                                s_time = float(seg.get("start_time", 0.0))
-                                dur = float(seg.get("duration", 0.0))
-                                e_time = float(seg.get("end_time", s_time + dur))
-                                if not (math.isfinite(s_time) and math.isfinite(e_time)):
-                                    continue
-                            except (ValueError, TypeError):
-                                continue
-                            c_start = max(start_ts, s_time)
-                            c_end = min(end_ts, e_time)
-                            if c_start < c_end:
-                                intervals.append((c_start, c_end))
-
-                    intervals.sort(key=lambda x: x[0])
-                    merged: list[tuple[float, float]] = []
-                    for s, e in intervals:
-                        if not merged or s > merged[-1][1] + 1.0:
-                            merged.append((s, e))
-                        else:
-                            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
-
-                    total_covered = sum(e - s for s, e in merged)
-                    req_duration = max(0.1, end_ts - start_ts)
-                    is_complete = bool(
-                        merged
-                        and merged[0][0] <= start_ts + 1.0
-                        and merged[-1][1] >= end_ts - 1.0
-                        and len(merged) == 1
-                    )
-                    gaps: list[dict[str, float]] = []
-                    if merged:
-                        if merged[0][0] > start_ts + 1.0:
-                            gaps.append({"start": start_ts, "end": merged[0][0]})
-                        for i in range(len(merged) - 1):
-                            gaps.append({"start": merged[i][1], "end": merged[i + 1][0]})
-                        if merged[-1][1] < end_ts - 1.0:
-                            gaps.append({"start": merged[-1][1], "end": end_ts})
-                    else:
-                        gaps.append({"start": start_ts, "end": end_ts})
-
-                    gap_quality = (
-                        "complete" if is_complete else ("partial" if total_covered > 0 else "empty")
-                    )
-
-                    return {
-                        "configured": True,
-                        "has_coverage": len(merged) > 0,
-                        "is_complete": is_complete,
-                        "gap_quality": gap_quality,
-                        "segments_count": len(segments),
-                        "requested_duration": round(req_duration, 2),
-                        "covered_duration": round(total_covered, 2),
-                        "actual_start": merged[0][0] if merged else None,
-                        "actual_end": merged[-1][1] if merged else None,
-                        "gaps": gaps if not is_complete else [],
-                    }
-                return {"configured": True, "has_coverage": False, "is_complete": False}
-        except Exception as err:
-            _LOGGER.debug("Coverage preflight check notice for %s: %s", clean_name, err)
-            return {"configured": True, "has_coverage": False, "is_complete": False}
-        finally:
-            if close_session:
-                await session.close()
-
-    async def export_clip(
-        self,
-        camera_name: str,
-        start_ts: float,
-        end_ts: float,
-        target_path: Path | str,
-    ) -> dict[str, Any]:
-        """Export retained clip window from Frigate HTTP API with bounded stream cap."""
-        if not self.base_url:
-            raise BufferUnavailableError(
-                "Frigate buffered provider not configured (missing base_url)"
-            )
-
-        clean_name = camera_name.strip()
-        if not re.match(r"^[a-zA-Z0-9_-]+$", clean_name):
-            raise RecorderError("INVALID_CAMERA_NAME")
-
-        try:
-            resolved_path = await asyncio.to_thread(Path(target_path).resolve)
-            await asyncio.to_thread(
-                lambda: resolved_path.parent.mkdir(parents=True, exist_ok=True)
-            )
-        except (OSError, RuntimeError, ValueError) as err:
-            _LOGGER.warning(
-                "Buffered export target setup failed for %s: %s",
-                clean_name,
-                type(err).__name__,
-            )
-            raise RecorderError(ERROR_MEDIA_SETUP_FAILED) from err
-
-        import aiohttp
-
-        quoted_name = urllib.parse.quote(clean_name)
-        url = f"{self.base_url}/api/{quoted_name}/start/{int(start_ts)}/end/{int(end_ts)}/clip.mp4"
-
-        headers: dict[str, str] = {}
-        if self.auth_token:
-            headers["Authorization"] = f"Bearer {self.auth_token}"
-
-        close_session = False
-        session = self._session
-        if session is None:
-            session = aiohttp.ClientSession()
-            close_session = True
-
-        file_handle: Any | None = None
-        download_success = False
-        try:
-            async with session.get(
-                url,
-                headers=headers,
-                allow_redirects=False,
-                timeout=aiohttp.ClientTimeout(total=self.timeout),
-            ) as resp:
-                if resp.status == 404:
-                    raise BufferUnavailableError("BUFFER_UNAVAILABLE")
-                if resp.status in (301, 302, 303, 307, 308):
-                    raise RecorderError("REDIRECT_NOT_ALLOWED")
-                if resp.status != 200:
-                    raise RecorderError(f"HTTP_{resp.status}")
-
-                file_handle = await asyncio.to_thread(open, resolved_path, "wb")
-                total_downloaded = 0
-                async for chunk in resp.content.iter_chunked(65536):
-                    total_downloaded += len(chunk)
-                    if total_downloaded > self.max_bytes:
-                        raise RecorderError("EXPORT_SIZE_EXCEEDED")
-                    await asyncio.to_thread(file_handle.write, chunk)
-
-                await asyncio.to_thread(file_handle.close)
-                file_handle = None
-
-                if total_downloaded == 0:
-                    raise BufferUnavailableError("EMPTY_BUFFER_EXPORT")
-
-                download_success = True
-                return {
-                    "downloaded_bytes": total_downloaded,
-                    "clock_source": "frigate_nvr",
-                    "time_quality": "provider_reported",
-                    "time_uncertainty_seconds": None,
-                }
-        except (aiohttp.ClientError, TimeoutError) as err:
-            raise BufferUnavailableError(f"Frigate connection error: {err}") from err
-        finally:
-            if file_handle is not None:
-                try:
-                    await asyncio.to_thread(file_handle.close)
-                except Exception:
-                    pass
-            if not download_success:
-                await asyncio.to_thread(resolved_path.unlink, missing_ok=True)
-            if close_session:
-                await session.close()

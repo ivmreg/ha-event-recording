@@ -132,7 +132,7 @@ class SessionsMixin(JournalStoreBase):
 
                 cur.execute("SELECT * FROM events WHERE event_id = ?;", (existing["event_id"],))
                 ev_row = cur.fetchone()
-                return getattr(self, "_sync_hydrate_event")(cur, ev_row), False, None, None
+                return self._sync_hydrate_event(cur, ev_row), False, None, None
 
             cur.execute("BEGIN IMMEDIATE;")
             try:
@@ -187,11 +187,11 @@ class SessionsMixin(JournalStoreBase):
 
                 inc_notify = None
                 if correlation_id:
-                    _, _, inc_notify = getattr(self, "_sync_create_or_join_incident")(
+                    _, _, inc_notify = self._sync_create_or_join_incident(
                         cur, correlation_id, event_id, reason="correlation_id"
                     )
                 elif auto_association_config and auto_association_config.get("enabled", False):
-                    auto_inc = getattr(self, "_sync_evaluate_auto_association")(
+                    auto_inc = self._sync_evaluate_auto_association(
                         cur,
                         event_id,
                         correlation_group=auto_association_config.get("correlation_group"),
@@ -219,7 +219,7 @@ class SessionsMixin(JournalStoreBase):
                 raise
 
             cur.execute("SELECT * FROM events WHERE event_id = ?;", (event_id,))
-            ev = getattr(self, "_sync_hydrate_event")(cur, cur.fetchone())
+            ev = self._sync_hydrate_event(cur, cur.fetchone())
             return ev, True, (event_id, 1), inc_notify
 
     async def admit_record_intent(
@@ -347,7 +347,7 @@ class SessionsMixin(JournalStoreBase):
                     (existing_source["event_id"],),
                 )
                 ev_row = cur.fetchone()
-                return getattr(self, "_sync_hydrate_event")(cur, ev_row), False, None, None, None
+                return self._sync_hydrate_event(cur, ev_row), False, None, None, None
 
             cur.execute("BEGIN IMMEDIATE;")
             try:
@@ -466,11 +466,11 @@ class SessionsMixin(JournalStoreBase):
                     )
 
                     if correlation_id:
-                        _, _, inc_notify = getattr(self, "_sync_create_or_join_incident")(
+                        _, _, inc_notify = self._sync_create_or_join_incident(
                             cur, correlation_id, target_event_id, reason="correlation_id"
                         )
                     elif auto_association_config and auto_association_config.get("enabled", False):
-                        auto_inc = getattr(self, "_sync_evaluate_auto_association")(
+                        auto_inc = self._sync_evaluate_auto_association(
                             cur,
                             target_event_id,
                             correlation_group=auto_association_config.get("correlation_group"),
@@ -580,11 +580,11 @@ class SessionsMixin(JournalStoreBase):
                     )
 
                     if correlation_id:
-                        _, _, inc_notify = getattr(self, "_sync_create_or_join_incident")(
+                        _, _, inc_notify = self._sync_create_or_join_incident(
                             cur, correlation_id, target_event_id, reason="correlation_id"
                         )
                     elif auto_association_config and auto_association_config.get("enabled", False):
-                        auto_inc = getattr(self, "_sync_evaluate_auto_association")(
+                        auto_inc = self._sync_evaluate_auto_association(
                             cur,
                             target_event_id,
                             correlation_group=auto_association_config.get("correlation_group"),
@@ -635,7 +635,7 @@ class SessionsMixin(JournalStoreBase):
                 raise
 
             cur.execute("SELECT * FROM events WHERE event_id = ?;", (target_event_id,))
-            ev = getattr(self, "_sync_hydrate_event")(cur, cur.fetchone())
+            ev = self._sync_hydrate_event(cur, cur.fetchone())
             return ev, True, intent_id, (target_event_id, ev.revision), inc_notify
 
     async def lease_record_intents(
@@ -920,7 +920,7 @@ class SessionsMixin(JournalStoreBase):
                     cur.execute("COMMIT;")
                     return CaptureFinishResult(status="replaced", session=session), None
 
-                event = getattr(self, "_sync_hydrate_event")(cur, event_row)
+                event = self._sync_hydrate_event(cur, event_row)
                 if event.capture_state in _TERMINAL_CAPTURE_STATES:
                     cur.execute("COMMIT;")
                     return (
@@ -1178,7 +1178,7 @@ class SessionsMixin(JournalStoreBase):
                 if row is None:
                     cur.execute("COMMIT;")
                     return CaptureFinishResult(status="replaced"), None
-                event = getattr(self, "_sync_hydrate_event")(cur, row)
+                event = self._sync_hydrate_event(cur, row)
                 if event.capture_state in _TERMINAL_CAPTURE_STATES:
                     cur.execute("COMMIT;")
                     return CaptureFinishResult(status="terminal", event=event), None
@@ -1295,7 +1295,7 @@ class SessionsMixin(JournalStoreBase):
         error_changed = sanitized_error != current_error
 
         if not state_changed and not error_changed:
-            return getattr(self, "_sync_hydrate_event")(cur, row), None
+            return self._sync_hydrate_event(cur, row), None
 
         was_final = current_state in ("ready", "partial")
         is_final = state in ("ready", "partial")
@@ -1334,7 +1334,7 @@ class SessionsMixin(JournalStoreBase):
             )
 
         cur.execute("SELECT * FROM events WHERE event_id = ?;", (event_id,))
-        ev = getattr(self, "_sync_hydrate_event")(cur, cur.fetchone())
+        ev = self._sync_hydrate_event(cur, cur.fetchone())
         return ev, (event_id, ev.revision)
 
     def _sync_update_capture_state(

@@ -45,14 +45,14 @@ COVERAGE_VERSION = 2
 #: reported as partial with a measured value.
 DEFAULT_GAP_TOLERANCE_SECONDS = 0.5
 
-TRUSTED_TIME_QUALITIES = frozenset({"host_recorded", "provider_reported"})
+TRUSTED_TIME_QUALITIES = frozenset({"host_recorded"})
 TRUSTED_CLOCK_SOURCES = frozenset(
-    {"ha_stream", "go2rtc", "frigate_nvr", "ntp", "ptp", "wall_clock"}
+    {"ha_stream", "go2rtc", "ntp", "ptp", "wall_clock"}
 )
 TRUSTED_CONTINUITIES = frozenset(
-    {"verified_segments", "contiguous", "continuous", "provider_verified"}
+    {"verified_segments", "contiguous", "continuous"}
 )
-BROKEN_CONTINUITIES = frozenset({"broken", "provider_partial"})
+BROKEN_CONTINUITIES = frozenset({"broken"})
 VALID_CONTINUITIES = frozenset(
     {
         *TRUSTED_CONTINUITIES,

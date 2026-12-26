@@ -43,7 +43,6 @@ from .core.store import JournalStore
 from .go2rtc_buffer import Go2rtcBufferManager
 from .recorder import (
     CameraRecorderAdapter,
-    FrigateBufferedAdapter,
     RecorderError,
     RecorderRegistry,
     ResourceQuarantinedError,
@@ -78,6 +77,7 @@ class DynamicSlotManager:
         self._waiting = 0
         self._cond = asyncio.Condition()
         self._notify_tasks: set[asyncio.Task[Any]] = set()
+        self._notify_pending = False
 
     @property
     def capacity(self) -> int:
@@ -164,11 +164,21 @@ class DynamicSlotManager:
                 self._cond.notify_all()
 
     def notify_capacity_changed(self) -> None:
-        """Wake up any waiting tasks when capacity or quarantined count changes."""
+        """Wake up any waiting tasks when capacity or quarantined count changes.
+
+        Debounced: only one notify task is pending at a time, preventing task
+        churn under heavy quarantine settlement activity.
+        """
+        if self._notify_pending:
+            return
+        self._notify_pending = True
 
         async def _notify() -> None:
-            async with self._cond:
-                self._cond.notify_all()
+            try:
+                async with self._cond:
+                    self._cond.notify_all()
+            finally:
+                self._notify_pending = False
 
         try:
             loop = asyncio.get_running_loop()
@@ -176,7 +186,7 @@ class DynamicSlotManager:
             self._notify_tasks.add(task)
             task.add_done_callback(self._notify_tasks.discard)
         except RuntimeError:
-            pass
+            self._notify_pending = False
 
     async def release(self) -> None:
         """Release a slot."""
@@ -609,7 +619,7 @@ class RecordingCoordinator:
                 await self.store.reconcile_storage_accounting()
                 self._accounting_at = now_time
         except Exception as err:
-            _LOGGER.debug("Notice on periodic retention maintenance: %s", err)
+            _LOGGER.warning("Error during periodic retention maintenance: %s", err)
 
     async def _finish_capture(
         self, event_id: str, valid_clips_count: int, error: str | None
@@ -629,7 +639,6 @@ __all__ = [
     "ESTIMATED_BYTES_PER_SECOND",
     "CaptureExecutor",
     "DynamicSlotManager",
-    "FrigateBufferedAdapter",
     "QueueOverflowError",
     "RecorderError",
     "RecordingCoordinator",

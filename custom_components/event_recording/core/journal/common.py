@@ -9,15 +9,26 @@ import asyncio
 import logging
 import sqlite3
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..media import MediaProbe
 from ..storage_ledger import StorageLedger, StoragePolicy
 
+if TYPE_CHECKING:
+    from ..models import Incident, RecordedEvent
+
 _LOGGER = logging.getLogger(__name__)
+
+SQLITE_IN_CHUNK_SIZE = 400
+
+
+def chunked[T](items: Sequence[T], size: int = SQLITE_IN_CHUNK_SIZE) -> Iterator[Sequence[T]]:
+    """Yield bounded slices so SQLite IN (...) queries stay well below variable limits."""
+    for idx in range(0, len(items), size):
+        yield items[idx : idx + size]
 
 SCHEMA_VERSION = 5
 MAX_PIN_LEASE_SECONDS = 900.0
@@ -41,7 +52,12 @@ def _dict_factory(cursor: sqlite3.Cursor, row: tuple[Any, ...]) -> dict[str, Any
 
 
 class JournalStoreBase:
-    """Base class declaring internal storage state and subscriber dispatch."""
+    """Base class declaring internal storage state and subscriber dispatch.
+
+    Cross-mixin method signatures are declared here so callers can use direct
+    method calls instead of getattr(), enabling type checking and IDE support.
+    Concrete implementations live in the domain mixins.
+    """
 
     _db_path: Path
     _media_root: Path
@@ -63,6 +79,76 @@ class JournalStoreBase:
     _last_backup_created_at: str | None
     _last_backup_from_version: int | None
     _last_backup_to_version: int | None
+
+    # --- Cross-mixin method signatures (implemented by domain mixins) ---
+
+    def _sync_hydrate_event(
+        self, cur: sqlite3.Cursor, event_row: dict[str, Any]
+    ) -> RecordedEvent:
+        """Hydrate a single event row. Implemented by EventsMixin."""
+        raise NotImplementedError
+
+    def _sync_hydrate_events(
+        self, cur: sqlite3.Cursor, rows: list[dict[str, Any]]
+    ) -> list[RecordedEvent]:
+        """Batch-hydrate event rows. Implemented by EventsMixin."""
+        raise NotImplementedError
+
+    def _sync_hydrate_incident(
+        self, cur: sqlite3.Cursor, incident_id: str
+    ) -> Incident | None:
+        """Hydrate a single incident. Implemented by IncidentsMixin."""
+        raise NotImplementedError
+
+    def _sync_compute_incident_input_tokens_batch(
+        self,
+        cur: sqlite3.Cursor,
+        incident_ids: list[str],
+        input_namespaces: list[str] | None = None,
+        *,
+        membership_revs: dict[str, int] | None = None,
+        pairs: list[tuple[str, str]] | None = None,
+    ) -> dict[tuple[str, str], str]:
+        """Batch-compute input tokens for (incident, namespace) pairs. Implemented by IncidentsMixin."""
+        raise NotImplementedError
+
+    def _sync_hydrate_incidents_batch(
+        self, cur: sqlite3.Cursor, incident_ids: list[str]
+    ) -> dict[str, Incident]:
+        """Batch-hydrate incidents. Implemented by IncidentsMixin."""
+        raise NotImplementedError
+
+    def _sync_recompute_incident_span(
+        self, cur: sqlite3.Cursor, incident_id: str
+    ) -> None:
+        """Recompute incident span. Implemented by IncidentsMixin."""
+        raise NotImplementedError
+
+    def _sync_create_or_join_incident(
+        self,
+        cur: sqlite3.Cursor,
+        incident_id: str,
+        event_id: str,
+        reason: str | None = None,
+    ) -> tuple[Incident, bool, tuple[str, int] | None]:
+        """Create or join an incident. Implemented by IncidentsMixin."""
+        raise NotImplementedError
+
+    def _sync_evaluate_auto_association(
+        self,
+        cur: sqlite3.Cursor,
+        event_id: str,
+        *,
+        correlation_group: str | None = None,
+        zone: str | None = None,
+        adjacent_zones: Any = None,
+        source_clock_offset_seconds: float = 0.0,
+        source_time_uncertainty_seconds: float = 0.0,
+        global_tolerance_seconds: float = 10.0,
+        max_incident_span_seconds: float = 300.0,
+    ) -> Incident | None:
+        """Evaluate auto-association for an event. Implemented by IncidentsMixin."""
+        raise NotImplementedError
 
     def _notify_subscribers(self, event_id: str, revision: int) -> None:
         """Dispatch revision notification to all registered event subscribers."""

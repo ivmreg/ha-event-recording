@@ -1,7 +1,7 @@
 """Capture execution and adapter dispatch for Event Recording coordinator.
 
 Coordinates per-resource capture sessions, slot concurrency acquisition,
-adapter dispatch (native camera, snapshot, buffered provider), durable
+adapter dispatch (native camera, snapshot), durable
 ownership revalidation each chunk, and quarantine-aware staging cleanup.
 """
 
@@ -18,21 +18,17 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
 from .const import (
-    CLOCK_SOURCE_FRIGATE,
     CLOCK_SOURCE_GO2RTC,
     CLOCK_SOURCE_HA_STREAM,
     CONF_GO2RTC_STREAM,
     CONF_RECORDING_PROVIDER,
     CONTINUITY_BROKEN,
     CONTINUITY_UNVERIFIED,
-    DEFAULT_EXPORT_DELAY_SECONDS,
-    ERROR_BUFFER_UNAVAILABLE,
     ERROR_EXPIRED_WINDOW,
     ERROR_QUEUE_OVERFLOW,
     ERROR_QUEUE_TIMEOUT,
     ERROR_RESOURCE_QUARANTINED,
     ERROR_STORAGE_CAPACITY_EXCEEDED,
-    MODE_BUFFERED,
     MODE_EXTEND,
     MODE_NATIVE_FIXED,
     MODE_NATIVE_SNAPSHOT,
@@ -40,7 +36,6 @@ from .const import (
     PROVIDER_HOME_ASSISTANT,
     TIME_QUALITY_ESTIMATED,
     TIME_QUALITY_HOST,
-    TIME_QUALITY_PROVIDER_REPORTED,
     VALID_CONTINUITIES,
 )
 from .core.capture_metrics import chunk_capture_metrics
@@ -54,7 +49,6 @@ from .core.storage_ledger import StorageCapacityError
 from .core.store import JournalStore
 from .recorder import (
     CameraRecorderAdapter,
-    FrigateBufferedAdapter,
     RecorderError,
     RecorderRegistry,
     ResourceQuarantinedError,
@@ -327,8 +321,7 @@ class CaptureExecutor:
         if not acquired:
             now_post = self.coordinator.now()
             if (
-                recording_mode != MODE_BUFFERED
-                and not session.hold
+                not session.hold
                 and now_post >= session.desired_capture_end
             ):
                 self.coordinator.expired_captures_count += 1
@@ -367,8 +360,7 @@ class CaptureExecutor:
 
             now = self.coordinator.now()
             if (
-                recording_mode != MODE_BUFFERED
-                and not session.hold
+                not session.hold
                 and now >= session.desired_capture_end
             ):
                 self.coordinator.expired_captures_count += 1
@@ -401,23 +393,6 @@ class CaptureExecutor:
                     session=session,
                     event=event,
                     scene_deadline=scene_deadline,
-                    ownership_group=ownership_group,
-                    valid_clips_count=valid_clips_count,
-                )
-                return
-
-            # -------------------------------------------------------------
-            # Mode B: Buffered Provider Export (Frigate NVR)
-            # -------------------------------------------------------------
-            if recording_mode == MODE_BUFFERED:
-                await self._capture_buffered(
-                    resource_key=resource_key,
-                    session=session,
-                    event=event,
-                    max_window_seconds=max_window_seconds,
-                    max_end_time=max_end_time,
-                    profile_snapshot=profile_snapshot,
-                    session_config=session_config,
                     ownership_group=ownership_group,
                     valid_clips_count=valid_clips_count,
                 )
@@ -838,117 +813,3 @@ class CaptureExecutor:
                     staging_path.unlink(missing_ok=True)
 
                 await self.hass.async_add_executor_job(_cleanup_snap_staging)
-
-    async def _capture_buffered(
-        self,
-        resource_key: str,
-        session: ResourceSession,
-        event: RecordedEvent,
-        max_window_seconds: float,
-        max_end_time: datetime,
-        profile_snapshot: dict[str, Any],
-        session_config: dict[str, Any],
-        ownership_group: str | None,
-        valid_clips_count: int,
-    ) -> None:
-        """Execute buffered clip export from upstream NVR."""
-        event_id = session.active_event_id
-        assert event_id is not None
-        staging_dir = self.store.media_root / ".staging"
-        staging_path = staging_dir / f"{event_id}_{uuid.uuid4().hex[:8]}.mp4"
-        buf_reservation = int(min(max_window_seconds, 60.0) * ESTIMATED_BYTES_PER_SECOND)
-        res_id = f"buf_{event_id}_{uuid.uuid4().hex[:6]}"
-
-        try:
-            await self.store.reserve_in_flight(res_id, staging_path, buf_reservation)
-
-            start_ts = event.start_at.timestamp()
-            end_ts = min(max_end_time, session.desired_capture_end).timestamp()
-            if end_ts <= start_ts:
-                end_ts = start_ts + float(profile_snapshot.get("window_seconds", 15.0))
-
-            export_delay = float(
-                profile_snapshot.get("export_delay_seconds", DEFAULT_EXPORT_DELAY_SECONDS)
-            )
-            now_ts = self.coordinator.now().timestamp()
-            wait_sec = (end_ts + export_delay) - now_ts
-            if wait_sec > 0:
-                await asyncio.sleep(min(wait_sec, float(max_window_seconds)))
-
-            cam_name = profile_snapshot.get("frigate_camera_name") or session_config.get(
-                "frigate_camera_name"
-            )
-            if not cam_name:
-                raise RecorderError("MISSING_FRIGATE_CAMERA_NAME")
-
-            frigate_url = profile_snapshot.get("frigate_base_url") or session_config.get(
-                "frigate_base_url"
-            )
-            frigate_token = profile_snapshot.get("frigate_auth_token") or session_config.get(
-                "frigate_auth_token"
-            )
-
-            adapter_cls = FrigateBufferedAdapter
-            adapter = adapter_cls(
-                base_url=frigate_url,
-                auth_token=frigate_token,
-            )
-
-            coverage_info = await adapter.check_recordings_coverage(
-                camera_name=cam_name, start_ts=start_ts, end_ts=end_ts
-            )
-            is_partial = not coverage_info.get("is_complete", False)
-            actual_start_dt = (
-                datetime.fromtimestamp(coverage_info["actual_start"], tz=UTC)
-                if coverage_info.get("actual_start") is not None
-                else None
-            )
-            actual_end_dt = (
-                datetime.fromtimestamp(coverage_info["actual_end"], tz=UTC)
-                if coverage_info.get("actual_end") is not None
-                else None
-            )
-
-            _export_meta = await adapter.export_clip(
-                camera_name=cam_name,
-                start_ts=start_ts,
-                end_ts=end_ts,
-                target_path=staging_path,
-            )
-
-            if self.registry.is_quarantined(resource_key, ownership_group):
-                raise ResourceQuarantinedError(f"Resource {resource_key} is quarantined")
-
-            await self.store.attach_and_promote_media(
-                event_id=event_id,
-                src_path=staging_path,
-                kind="video",
-                mime_type="video/mp4",
-                is_uncertain=is_partial,
-                finalize=True,
-                requested_start=event.start_at,
-                requested_end=session.desired_capture_end,
-                capture_start=actual_start_dt,
-                capture_end=actual_end_dt,
-                time_quality=TIME_QUALITY_PROVIDER_REPORTED,
-                clock_source=CLOCK_SOURCE_FRIGATE,
-                time_uncertainty_seconds=0.5,
-                continuity=(
-                    "provider_partial" if is_partial else "provider_verified"
-                ),
-                reservation_id=res_id,
-                adopt_staging=True,
-            )
-            valid_clips_count += 1
-            await self.finish_capture(event_id, valid_clips_count, None)
-        except Exception as buf_err:
-            clean_err = sanitize_capture_error(buf_err) or ERROR_BUFFER_UNAVAILABLE
-            await self.finish_capture(event_id, valid_clips_count, clean_err)
-        finally:
-            self.store.storage_ledger.release_reservation(res_id)
-            if not self.registry.is_quarantined(resource_key, ownership_group):
-
-                def _cleanup_buf_staging() -> None:
-                    staging_path.unlink(missing_ok=True)
-
-                await self.hass.async_add_executor_job(_cleanup_buf_staging)

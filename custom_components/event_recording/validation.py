@@ -10,14 +10,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-try:
-    import probatio as vol
-except ImportError:
-    try:
-        import voluptuous as vol
-    except ImportError:
-        vol = None  # type: ignore[assignment]
-
 from .core.validation import (
     FieldSpec,
     IdSpec,
@@ -31,6 +23,7 @@ from .core.validation import (
     validate_payload_json,
     validate_safe_id,
 )
+from .vol_compat import vol
 
 
 def spec_validator(spec: FieldSpec) -> Callable[[Any], Any]:

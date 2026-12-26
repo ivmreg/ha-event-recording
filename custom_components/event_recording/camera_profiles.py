@@ -8,7 +8,6 @@ from collections.abc import Mapping
 from typing import Any
 
 from .const import (
-    MODE_BUFFERED,
     MODE_EXTEND,
     MODE_NATIVE_FIXED,
     MODE_NATIVE_SNAPSHOT,
@@ -17,8 +16,6 @@ from .const import (
 )
 from .core.validation import (
     SPEC_CHUNK_SECONDS,
-    SPEC_EXPORT_DELAY_SECONDS,
-    SPEC_FRIGATE_CAMERA_NAME,
     SPEC_GROUP_OR_ZONE,
     SPEC_LABEL,
     SPEC_LOOKBACK_SECONDS,
@@ -119,7 +116,7 @@ def validate_camera_profile(camera_entity: str, profile: Mapping[str, Any]) -> d
             errors[field] = f"invalid_{field}"
 
     recording_mode = profile.get("recording_mode", "extend")
-    if recording_mode not in (MODE_EXTEND, MODE_NATIVE_FIXED, MODE_NATIVE_SNAPSHOT, MODE_BUFFERED):
+    if recording_mode not in (MODE_EXTEND, MODE_NATIVE_FIXED, MODE_NATIVE_SNAPSHOT):
         errors["recording_mode"] = "invalid_recording_mode"
 
     provider = profile.get("recording_provider", PROVIDER_HOME_ASSISTANT)
@@ -132,27 +129,6 @@ def validate_camera_profile(camera_entity: str, profile: Mapping[str, Any]) -> d
             validate_go2rtc_stream_alias(profile.get("go2rtc_stream"))
         except ValueError:
             errors["go2rtc_stream"] = "invalid_go2rtc_stream"
-
-    if recording_mode == "buffered":
-        base_url = profile.get("frigate_base_url")
-        cam_name = profile.get("frigate_camera_name")
-        if (
-            not isinstance(base_url, str)
-            or not (base_url.startswith("http://") or base_url.startswith("https://"))
-        ):
-            errors["frigate_base_url"] = "invalid_frigate_base_url"
-        try:
-            SPEC_FRIGATE_CAMERA_NAME.validate(cam_name)
-        except ValidationError:
-            errors["frigate_camera_name"] = "invalid_frigate_camera_name"
-        export_delay = profile.get("export_delay_seconds", 5)
-        if type(export_delay) is not int:
-            errors["export_delay_seconds"] = "invalid_export_delay_seconds"
-        else:
-            try:
-                SPEC_EXPORT_DELAY_SECONDS.validate(export_delay)
-            except ValidationError:
-                errors["export_delay_seconds"] = "invalid_export_delay_seconds"
 
     for group_field in ("ownership_group", "correlation_group", "zone"):
         raw_grp = profile.get(group_field)
